@@ -4,7 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "edgekvm"
+path = "src/main.rs"
+
 [dependencies]
 kvm-event.workspace = true
 kvm-proto.workspace = true
+kvm-transport.workspace = true
+kvm-platform.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tokio.workspace = true
 tracing.workspace = true
+tracing-subscriber.workspace = true

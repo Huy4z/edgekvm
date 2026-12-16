@@ -1,0 +1,150 @@
+//! TLS 1.3 双向认证：不走 CA 体系，而是直接比对对端证书的 SHA-256 指纹。
+//!
+//! 指纹匹配只证明“对方出示了这张证书”；握手中的签名校验（verify_tls13_signature）
+//! 再证明“对方持有这张证书的私钥”。两者缺一不可。
+
+use std::sync::Arc;
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, ServerConfig, SignatureScheme};
+use tracing::warn;
+
+use crate::{Fingerprint, Identity, TransportError};
+
+/// 建好的客户端/服务端 TLS 配置，可在多次连接间复用。
+#[derive(Clone)]
+pub struct TlsSetup {
+    pub(crate) server: Arc<ServerConfig>,
+    pub(crate) client: Arc<ClientConfig>,
+}
+
+impl TlsSetup {
+    pub fn new(identity: &Identity, trusted: &[Fingerprint]) -> Result<Self, TransportError> {
+        // `ring` 后端在当前 rustls 版本标记了 deprecated（因不含后量子算法），
+        // 但它无需 C/CMake 工具链且纯静态构建稳定，局域网 mTLS 场景完全足够。
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let verifier = Arc::new(PinnedVerifier {
+            trusted: trusted.to_vec(),
+            algs: provider.signature_verification_algorithms,
+        });
+
+        let server = ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_client_cert_verifier(verifier.clone())
+            .with_single_cert(vec![identity.cert.clone()], identity.key())?;
+
+        let client = ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_client_auth_cert(vec![identity.cert.clone()], identity.key())?;
+
+        Ok(Self { server: Arc::new(server), client: Arc::new(client) })
+    }
+}
+
+#[derive(Debug)]
+struct PinnedVerifier {
+    trusted: Vec<Fingerprint>,
+    algs: WebPkiSupportedAlgorithms,
+}
+
+impl PinnedVerifier {
+    fn check(&self, cert: &CertificateDer<'_>) -> Result<(), rustls::Error> {
+        let fp = Fingerprint::of(cert);
+        if self.trusted.contains(&fp) {
+            Ok(())
+        } else {
+            warn!("rejected untrusted peer certificate {fp}");
+            Err(rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure))
+        }
+    }
+}
+
+impl ServerCertVerifier for PinnedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.check(end_entity).map(|_| ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+impl ClientCertVerifier for PinnedVerifier {
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.check(end_entity).map(|_| ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.algs)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.algs)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algs.supported_schemes()
+    }
+}
+
+/// 把握手失败的 I/O 错误细分成“对端不可信 / 被对端拒绝 / 其它”，方便上层给出可操作的提示。
+pub(crate) fn classify_handshake_error(e: std::io::Error) -> TransportError {
+    if let Some(tls) = e.get_ref().and_then(|inner| inner.downcast_ref::<rustls::Error>()) {
+        return match tls {
+            rustls::Error::InvalidCertificate(_) => TransportError::Untrusted,
+            rustls::Error::AlertReceived(alert) => TransportError::RejectedByPeer(format!("{alert:?}")),
+            other => TransportError::Handshake(other.to_string()),
+        };
+    }
+    TransportError::Handshake(e.to_string())
+}
