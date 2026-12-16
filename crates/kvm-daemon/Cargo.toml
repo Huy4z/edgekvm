@@ -1,0 +1,10 @@
+[package]
+name = "kvm-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kvm-event.workspace = true
+kvm-proto.workspace = true
+tracing.workspace = true
