@@ -13,6 +13,9 @@ rustls.workspace = true
 tokio-rustls.workspace = true
 rcgen.workspace = true
 sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+if-addrs = "0.16"
 
 [dev-dependencies]
 kvm-event.workspace = true
