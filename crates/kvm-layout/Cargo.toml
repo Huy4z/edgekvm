@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 kvm-proto.workspace = true
+thiserror.workspace = true
