@@ -27,10 +27,8 @@ impl TlsSetup {
         // 但它无需 C/CMake 工具链且纯静态构建稳定，局域网 mTLS 场景完全足够。
         #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let verifier = Arc::new(PinnedVerifier {
-            trusted: trusted.to_vec(),
-            algs: provider.signature_verification_algorithms,
-        });
+        let verifier =
+            Arc::new(PinnedVerifier { trusted: trusted.to_vec(), algs: provider.signature_verification_algorithms });
 
         let server = ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])?

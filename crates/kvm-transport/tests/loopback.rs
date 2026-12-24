@@ -34,7 +34,7 @@ async fn mutual_trust_exchanges_frames_both_ways() {
     let (mut s, mut c) = (s.unwrap(), c.unwrap());
 
     let key = Frame::Input { seq: 1, ts_us: 5, event: InputEvent::Key { code: 30, pressed: true } };
-    c.try_send(key).unwrap();
+    c.try_send(key.clone()).unwrap();
     c.try_send(Frame::Ping { nonce: 9 }).unwrap();
     assert_eq!(timeout(Duration::from_secs(2), s.recv()).await.unwrap(), Some(key));
     assert_eq!(timeout(Duration::from_secs(2), s.recv()).await.unwrap(), Some(Frame::Ping { nonce: 9 }));

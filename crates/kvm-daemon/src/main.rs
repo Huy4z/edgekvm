@@ -168,9 +168,7 @@ fn default_config_dir() -> Result<PathBuf> {
 }
 
 fn parse_fps(raw: &[String]) -> Result<Vec<Fingerprint>> {
-    raw.iter()
-        .map(|s| s.parse::<Fingerprint>().map_err(anyhow::Error::from))
-        .collect()
+    raw.iter().map(|s| s.parse::<Fingerprint>().map_err(anyhow::Error::from)).collect()
 }
 
 fn spawn_shutdown_signal() -> watch::Receiver<bool> {
@@ -179,8 +177,8 @@ fn spawn_shutdown_signal() -> watch::Receiver<bool> {
         let ctrl_c = tokio::signal::ctrl_c();
         #[cfg(unix)]
         {
-            let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("register SIGTERM");
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("register SIGTERM");
             tokio::select! {
                 _ = ctrl_c => {}
                 _ = term.recv() => {}
@@ -244,7 +242,9 @@ fn cmd_check() -> Result<()> {
         if !chk.uinput_ok {
             println!();
             println!("To allow virtual device injection without sudo, add a udev rule:");
-            println!(r#"  echo 'KERNEL=="uinput", GROUP="input", MODE="0660"' | sudo tee /etc/udev/rules.d/99-edgekvm-uinput.rules"#);
+            println!(
+                r#"  echo 'KERNEL=="uinput", GROUP="input", MODE="0660"' | sudo tee /etc/udev/rules.d/99-edgekvm-uinput.rules"#
+            );
             println!("  sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput");
         }
         Ok(())
@@ -399,9 +399,7 @@ async fn cmd_bench(count: usize) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
     let cli = Cli::parse();

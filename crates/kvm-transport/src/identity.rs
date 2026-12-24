@@ -3,6 +3,7 @@
 use std::fmt;
 use std::fs;
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::str::FromStr;
@@ -66,6 +67,28 @@ pub struct Identity {
 const CERT_FILE: &str = "cert.pem";
 const KEY_FILE: &str = "key.pem";
 
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
+}
+
+fn create_private_key_file(path: &Path) -> std::io::Result<fs::File> {
+    #[cfg(unix)]
+    {
+        fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::OpenOptions::new().write(true).create(true).truncate(true).open(path)
+    }
+}
+
 impl Identity {
     /// 生成一个只存在于内存的新身份（测试用）。
     pub fn generate() -> Result<Self, TransportError> {
@@ -89,9 +112,9 @@ impl Identity {
             return Ok(Self { fingerprint: Fingerprint::of(&cert), cert, key });
         }
 
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        create_private_dir(dir)?;
         let ck = rcgen::generate_simple_self_signed(vec!["edgekvm".to_string()])?;
-        let mut kf = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&key_path)?;
+        let mut kf = create_private_key_file(&key_path)?;
         kf.write_all(ck.signing_key.serialize_pem().as_bytes())?;
         fs::write(&cert_path, ck.cert.pem())?;
 
@@ -128,9 +151,12 @@ mod tests {
         let a = Identity::load_or_generate(&dir).unwrap();
         let b = Identity::load_or_generate(&dir).unwrap();
         assert_eq!(a.fingerprint, b.fingerprint);
-        use std::os::unix::fs::PermissionsExt;
-        let mode = fs::metadata(dir.join(KEY_FILE)).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(dir.join(KEY_FILE)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

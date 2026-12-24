@@ -61,12 +61,8 @@ async fn bidirectional_control_and_disconnect_stuck_key_recovery() {
     let (shut_a_tx, shut_a_rx) = watch::channel(false);
     let (shut_b_tx, shut_b_rx) = watch::channel(false);
 
-    let task_a = tokio::spawn(async move {
-        run_session(conn_a, &mut cap_a, &mut emu_a, hk(), true, shut_a_rx).await
-    });
-    let task_b = tokio::spawn(async move {
-        run_session(conn_b, &mut cap_b, &mut emu_b, hk(), false, shut_b_rx).await
-    });
+    let task_a = tokio::spawn(async move { run_session(conn_a, &mut cap_a, &mut emu_a, hk(), true, shut_a_rx).await });
+    let task_b = tokio::spawn(async move { run_session(conn_b, &mut cap_b, &mut emu_b, hk(), false, shut_b_rx).await });
 
     // 留一点时间完成初始 Hello 握手
     sleep(Duration::from_millis(50)).await;

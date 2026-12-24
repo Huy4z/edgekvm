@@ -1,0 +1,8 @@
+[package]
+name = "kvm-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kvm-proto.workspace = true
