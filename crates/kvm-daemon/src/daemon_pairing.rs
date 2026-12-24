@@ -17,9 +17,19 @@ use crate::config::device_id_to_hex;
 use crate::daemon_state::{PairingDirection, PairingSessionSummary};
 
 pub(crate) enum PairingTaskEvent {
-    PromptReady { summary: PairingSessionSummary, decision_tx: oneshot::Sender<bool> },
-    Completed { session_id: u64, outcome: PairingOutcome },
-    Failed { session_id: u64, reason: String },
+    PromptReady {
+        summary: PairingSessionSummary,
+        decision_tx: oneshot::Sender<bool>,
+        ready_tx: Option<oneshot::Sender<()>>,
+    },
+    Completed {
+        session_id: u64,
+        outcome: PairingOutcome,
+    },
+    Failed {
+        session_id: u64,
+        reason: String,
+    },
 }
 
 struct ActivePairing {
@@ -178,6 +188,7 @@ fn summarize_pending(p: &PendingPairing) -> PairingSessionSummary {
         peer_name: p.peer_name.clone(),
         peer_addr: p.peer_addr,
         code: p.code_formatted(),
+        code_formatted: p.code_formatted(),
         role: PairingDirection::from(p.role),
     }
 }
@@ -197,7 +208,19 @@ fn make_prompt(
             *session_slot.lock().unwrap() = pending.session_id;
             let summary = summarize_pending(&pending);
             let (decision_tx, decision_rx) = oneshot::channel();
-            if event_tx.send(PairingTaskEvent::PromptReady { summary: summary.clone(), decision_tx }).is_err() {
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let prompt_event =
+                PairingTaskEvent::PromptReady { summary: summary.clone(), decision_tx, ready_tx: Some(ready_tx) };
+            if event_tx.send(prompt_event).is_err() {
+                if let Some(slot) = reply_slot
+                    && let Some(reply) = slot.lock().unwrap().take()
+                {
+                    let _ = reply.send(Err(anyhow!("daemon closed during pairing")));
+                }
+                return false;
+            }
+            // 等待事件循环把会话登记进挂起列表后再返回摘要，避免调用方立刻确认时撞上竞态。
+            if ready_rx.await.is_err() {
                 if let Some(slot) = reply_slot
                     && let Some(reply) = slot.lock().unwrap().take()
                 {

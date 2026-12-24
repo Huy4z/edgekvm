@@ -127,10 +127,13 @@ where
     B: TextClipboard,
 {
     match event {
-        PairingTaskEvent::PromptReady { summary, decision_tx } => {
+        PairingTaskEvent::PromptReady { summary, decision_tx, ready_tx } => {
             rt.pairing.on_prompt_ready(summary.clone(), decision_tx);
             rt.emit(DaemonEvent::PairingRequested(summary));
             rt.emit(DaemonEvent::StateChanged);
+            if let Some(tx) = ready_tx {
+                let _ = tx.send(());
+            }
         }
         PairingTaskEvent::Completed { session_id, outcome } => {
             rt.pairing.finish_session(session_id);

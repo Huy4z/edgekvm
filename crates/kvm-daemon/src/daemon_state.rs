@@ -40,6 +40,7 @@ pub struct PairingSessionSummary {
     pub peer_name: String,
     pub peer_addr: SocketAddr,
     pub code: String,
+    pub code_formatted: String,
     pub role: PairingDirection,
 }
 

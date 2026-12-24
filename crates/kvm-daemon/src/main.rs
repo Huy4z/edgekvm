@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use kvm_daemon::backends::{CaptureBackend, InjectorBackend};
 use kvm_daemon::runtime::{SessionOutcome, run_session};
-use kvm_daemon::{DaemonConfig, EdgeKvmDaemon, PlatformBundle};
+use kvm_daemon::{ControlServer, DaemonConfig, EdgeKvmDaemon, PlatformBundle};
 use kvm_event::keycode::Hotkey;
 use kvm_platform::{NullCapture, NullClipboard, NullDisplayGroup, NullInjector};
 use kvm_proto::Frame;
@@ -17,6 +17,7 @@ use tracing::{info, warn};
 
 const DEFAULT_HOTKEY: &str = "LEFTCTRL+LEFTALT+SPACE";
 const DEFAULT_BIND: &str = "0.0.0.0:24800";
+const DEFAULT_CONTROL_BIND: &str = "127.0.0.1:24801";
 
 #[derive(Parser)]
 #[command(name = "edgekvm", version, about = "Low-latency mTLS software KVM (Linux evdev/uinput)")]
@@ -55,6 +56,9 @@ enum Command {
         /// 监听地址（默认 0.0.0.0:24800）
         #[arg(long, default_value = DEFAULT_BIND)]
         bind: String,
+        /// 本机控制接口回环监听地址（仅允许 127.0.0.1 或 [::1]）
+        #[arg(long, default_value = DEFAULT_CONTROL_BIND)]
+        control_bind: String,
         /// 设备显示名（默认取主机名）
         #[arg(long)]
         name: Option<String>,
@@ -275,7 +279,7 @@ async fn cmd_connect(config_dir: &Path, addr: &str, args: SessionArgs) -> Result
     Ok(())
 }
 
-async fn cmd_run(config_dir: &Path, bind: &str, name: Option<String>) -> Result<()> {
+async fn cmd_run(config_dir: &Path, bind: &str, control_bind: &str, name: Option<String>) -> Result<()> {
     let display_name = name
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()))
@@ -290,10 +294,24 @@ async fn cmd_run(config_dir: &Path, bind: &str, name: Option<String>) -> Result<
         clipboard: NullClipboard,
     };
     let (handle, task) = EdgeKvmDaemon::start_udp(cfg, platform).await?;
+    let control = match ControlServer::start(handle.clone(), control_bind).await {
+        Ok(control) => control,
+        Err(err) => {
+            let _ = handle.shutdown().await;
+            let _ = task.await;
+            return Err(err.into());
+        }
+    };
     let mut shutdown = spawn_shutdown_signal();
-    info!(listen_addr = %handle.listen_addr(), "EdgeKVM daemon running; press Ctrl+C to stop");
+    info!(
+        listen_addr = %handle.listen_addr(),
+        control_listen = %control.local_addr(),
+        control_url = %control.control_url(),
+        "EdgeKVM daemon running; local control UI ready; press Ctrl+C to stop"
+    );
     let _ = shutdown.changed().await;
     let _ = handle.shutdown().await;
+    control.shutdown().await;
     task.await??;
     Ok(())
 }
@@ -372,7 +390,7 @@ async fn main() -> Result<()> {
         Command::Check => cmd_check(),
         Command::Listen { bind, common } => cmd_listen(&config_dir, &bind, common).await,
         Command::Connect { addr, common } => cmd_connect(&config_dir, &addr, common).await,
-        Command::Run { bind, name } => cmd_run(&config_dir, &bind, name).await,
+        Command::Run { bind, control_bind, name } => cmd_run(&config_dir, &bind, &control_bind, name).await,
         Command::Bench { count } => cmd_bench(count).await,
     }
 }
