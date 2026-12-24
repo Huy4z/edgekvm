@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use kvm_proto::ALPN_BUSINESS;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -30,16 +31,18 @@ impl TlsSetup {
         let verifier =
             Arc::new(PinnedVerifier { trusted: trusted.to_vec(), algs: provider.signature_verification_algorithms });
 
-        let server = ServerConfig::builder_with_provider(provider.clone())
+        let mut server = ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_client_cert_verifier(verifier.clone())
             .with_single_cert(vec![identity.cert.clone()], identity.key())?;
+        server.alpn_protocols = vec![ALPN_BUSINESS.to_vec()];
 
-        let client = ClientConfig::builder_with_provider(provider)
+        let mut client = ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_client_auth_cert(vec![identity.cert.clone()], identity.key())?;
+        client.alpn_protocols = vec![ALPN_BUSINESS.to_vec()];
 
         Ok(Self { server: Arc::new(server), client: Arc::new(client) })
     }

@@ -7,7 +7,9 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
 use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
+use kvm_proto::DeviceId;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use sha2::{Digest, Sha256};
@@ -21,6 +23,15 @@ pub struct Fingerprint(pub [u8; 32]);
 impl Fingerprint {
     pub fn of(cert: &CertificateDer<'_>) -> Self {
         Self(Sha256::digest(cert.as_ref()).into())
+    }
+
+    /// 与协议层设备主键 `DeviceId` 互转：两者都是证书 DER 的完整 32 字节 SHA-256。
+    pub fn device_id(self) -> DeviceId {
+        DeviceId(self.0)
+    }
+
+    pub fn from_device_id(device_id: DeviceId) -> Self {
+        Self(device_id.0)
     }
 }
 
@@ -92,9 +103,7 @@ fn create_private_key_file(path: &Path) -> std::io::Result<fs::File> {
 impl Identity {
     /// 生成一个只存在于内存的新身份（测试用）。
     pub fn generate() -> Result<Self, TransportError> {
-        let ck = rcgen::generate_simple_self_signed(vec!["edgekvm".to_string()])?;
-        let cert = ck.cert.der().clone();
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
+        let (cert, key, _, _) = generate_material()?;
         Ok(Self { fingerprint: Fingerprint::of(&cert), cert, key })
     }
 
@@ -113,19 +122,48 @@ impl Identity {
         }
 
         create_private_dir(dir)?;
-        let ck = rcgen::generate_simple_self_signed(vec!["edgekvm".to_string()])?;
+        let (cert, key, key_pem, cert_pem) = generate_material()?;
         let mut kf = create_private_key_file(&key_path)?;
-        kf.write_all(ck.signing_key.serialize_pem().as_bytes())?;
-        fs::write(&cert_path, ck.cert.pem())?;
+        kf.write_all(key_pem.as_bytes())?;
+        fs::write(&cert_path, cert_pem)?;
 
-        let cert = ck.cert.der().clone();
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.signing_key.serialize_der()));
         Ok(Self { fingerprint: Fingerprint::of(&cert), cert, key })
     }
 
     pub(crate) fn key(&self) -> PrivateKeyDer<'static> {
         self.key.clone_key()
     }
+}
+
+/// 生成长期有效的自签名证书：有效期 15 年，避免短期证书到期导致全体设备失联。
+fn generate_material() -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>, String, String), TransportError> {
+    let (year, month, day) = current_utc_ymd();
+    let mut params = rcgen::CertificateParams::new(vec!["edgekvm".to_string()])?;
+    params.not_before = rcgen::date_time_ymd(year, month, day);
+    params.not_after = rcgen::date_time_ymd(year + 15, month, day);
+    let signing_key = rcgen::KeyPair::generate()?;
+    let cert = params.self_signed(&signing_key)?;
+    let cert_der = cert.der().clone();
+    let cert_pem = cert.pem();
+    let key_pem = signing_key.serialize_pem();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+    Ok((cert_der, key, key_pem, cert_pem))
+}
+
+fn current_utc_ymd() -> (i32, u8, u8) {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let days = secs.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { year + 1 } else { year };
+    (year as i32, month as u8, day as u8)
 }
 
 #[cfg(test)]
