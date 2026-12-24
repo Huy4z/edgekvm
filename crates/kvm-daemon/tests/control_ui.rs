@@ -167,6 +167,7 @@ async fn embedded_control_ui_obeys_visual_glossary_routes_and_modal_focus_audit(
         "拒绝",
         "退出信任设备群",
         "本机防火墙可能阻止发现，请放行专用网络上的 EdgeKVM 端口",
+        "edgekvm firewall --print",
     ];
     for copy in required_copy {
         assert!(combined.contains(copy), "required control copy {copy:?} missing from UI");

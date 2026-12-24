@@ -42,7 +42,7 @@
     <section class="banner banner-amber hidden" id="firewallBanner" role="alert">
       <strong>防火墙自检提示</strong>
       <span id="firewallText">本机防火墙可能阻止发现，请放行专用网络上的 EdgeKVM 端口</span>
-      <span class="banner-sub" id="firewallGuidance"></span>
+      <span class="banner-sub" id="firewallGuidance">仅放行专用网络（Windows Private 配置文件 / Linux home 区域）；运行 edgekvm firewall --print 查看放行命令。</span>
       <button type="button" class="btn btn-small" id="firewallDismiss">知道了</button>
     </section>
     <section class="banner banner-amber hidden" id="conflictBanner" role="status">

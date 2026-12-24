@@ -1,6 +1,6 @@
 //! EdgeKVM 守护进程的核心逻辑。
 
-pub mod backends;
+pub mod autostart;
 pub mod browser;
 pub mod config;
 pub mod control_api;
@@ -14,9 +14,7 @@ mod daemon_events;
 pub mod daemon_handle;
 pub mod daemon_pairing;
 pub mod daemon_state;
-pub mod guard;
-pub mod runtime;
-pub mod session;
+pub mod firewall;
 pub mod ui_assets;
 
 pub use config::{DAEMON_STATE_FILE, DaemonConfig, DaemonStateFile, SavedWorkspaceLayout, TRUST_STORE_FILE};

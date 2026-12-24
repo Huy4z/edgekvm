@@ -9,6 +9,9 @@ use crate::control_api::{
 };
 use crate::daemon_handle::DaemonHandle;
 
+/// 防火墙自检提示（仅专用网络，并指向 `edgekvm firewall --print` 放行模板）。
+pub use crate::firewall::FIREWALL_GUIDANCE as FIREWALL_SELF_CHECK_HINT;
+
 /// 路由分发结果：普通 JSON 响应或切换到 SSE 长连接。
 pub enum DispatchResult {
     Json { status: u16, body: String },

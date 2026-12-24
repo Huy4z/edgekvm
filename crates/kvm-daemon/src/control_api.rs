@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::device_id_to_hex;
 
-/// 防火墙自检告警时的本地化提示文案。
-pub const FIREWALL_GUIDANCE: &str = "本机防火墙可能阻止发现，请放行专用网络上的 EdgeKVM 端口";
+/// 防火墙自检告警时的本地化提示文案（仅专用网络 + `edgekvm firewall --print` 引导）。
+pub const FIREWALL_GUIDANCE: &str = crate::firewall::FIREWALL_GUIDANCE;
 
 /// 统一的控制接口 JSON 错误体。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -14,3 +14,6 @@ cargo test --workspace
 
 echo "==> cargo check --workspace --target x86_64-pc-windows-gnu"
 cargo check --workspace --target x86_64-pc-windows-gnu
+
+echo "==> cargo clippy --workspace --target x86_64-pc-windows-gnu -- -D warnings"
+cargo clippy --workspace --target x86_64-pc-windows-gnu -- -D warnings

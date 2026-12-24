@@ -435,7 +435,7 @@ function renderFirewallBanner() {
   dom.firewallGuidance.textContent =
     guidance && guidance !== FIREWALL_DEFAULT
       ? guidance
-      : '请在系统防火墙中允许 EdgeKVM 在专用网络上通信，然后重新扫描。';
+      : '请仅在专用网络（Windows Private 配置文件 / Linux home 区域）放行 EdgeKVM TCP 24800 与 UDP 42421；运行 edgekvm firewall --print 查看放行命令。';
 }
 
 function renderScanList() {
