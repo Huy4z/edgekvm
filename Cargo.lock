@@ -410,6 +410,8 @@ version = "0.1.0"
 dependencies = [
  "evdev",
  "kvm-event",
+ "kvm-layout",
+ "kvm-proto",
  "thiserror",
  "tokio",
  "tracing",

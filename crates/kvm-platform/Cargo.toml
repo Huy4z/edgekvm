@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 kvm-event.workspace = true
+kvm-layout.workspace = true
+kvm-proto.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true

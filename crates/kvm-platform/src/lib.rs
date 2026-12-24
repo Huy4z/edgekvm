@@ -1,23 +1,27 @@
-//! 平台输入捕获与注入抽象。
+//! 平台能力抽象：本机屏组读取、共享边捕获、键鼠注入与文本剪贴板。
 //!
-//! 上层状态机和事件循环只面向 [`InputCapture`] 和 [`InputEmulation`] 编程：
-//! - Linux 下默认走内核 `evdev` + `uinput`（一期主路径）；
-//! - 自动化测试走 [`mock`] 内存假设备；
-//! - 单机调试或单向模式可搭配 [`NullCapture`] / [`NullEmulation`]；
-//! - Windows 后端保留扩展位，二期按需补齐。
+//! 上层状态机和事件循环只面向四个正交接口编程：
+//! - [`DisplayGroupProvider`] 读取**本机屏组**及变更通知；
+//! - [`EdgeInputCapture`] 捕获**共享边**与输入事件，支持鼠标/键盘独立抓取掩码；
+//! - [`InputInjector`] 注入键鼠、绝对入口落点与全量松键释放；
+//! - [`TextClipboard`] 读写并监听纯文本剪贴板。
+//!
+//! 自动化测试走 [`mock`] 内存假设备；单机调试可用 [`NullCapture`] /
+//! [`NullInjector`] / [`NullDisplayGroup`] / [`NullClipboard`]。
 
-use std::future::Future;
-
-use kvm_event::InputEvent;
 use thiserror::Error;
+
+pub mod traits;
+
+mod null;
+
+pub use null::*;
+pub use traits::*;
 
 pub mod mock;
 
 #[cfg(target_os = "linux")]
-pub mod linux;
-
-#[cfg(target_os = "windows")]
-pub mod windows;
+pub mod linux_fallback;
 
 #[derive(Debug, Error)]
 pub enum PlatformError {
@@ -31,43 +35,4 @@ pub enum PlatformError {
     Io(#[from] std::io::Error),
     #[error("unsupported platform feature: {0}")]
     Unsupported(&'static str),
-}
-
-/// 捕获本机物理键鼠输入，并支持按需独占抓取（吞掉本地响应）。
-pub trait InputCapture: Send {
-    /// 等待下一个规范化输入事件。实现必须支持在 `tokio::select!` 中安全取消。
-    fn next_event(&mut self) -> impl Future<Output = Result<InputEvent, PlatformError>> + Send;
-
-    /// `true` 表示独占抓取物理设备（发往远端）；`false` 表示归还给本机桌面。
-    fn set_grab(&mut self, grab: bool) -> Result<(), PlatformError>;
-}
-
-/// 把远端传来的输入事件注入到本机操作系统。
-pub trait InputEmulation: Send {
-    fn inject(&mut self, event: InputEvent) -> Result<(), PlatformError>;
-}
-
-/// 空捕获端：永远不产生事件（用于仅接收模式或单机调试）。
-#[derive(Debug, Default)]
-pub struct NullCapture;
-
-impl InputCapture for NullCapture {
-    async fn next_event(&mut self) -> Result<InputEvent, PlatformError> {
-        std::future::pending().await
-    }
-
-    fn set_grab(&mut self, _grab: bool) -> Result<(), PlatformError> {
-        Ok(())
-    }
-}
-
-/// 空注入端：丢弃所有注入事件（用于仅发送模式或单机调试）。
-#[derive(Debug, Default)]
-pub struct NullEmulation;
-
-impl InputEmulation for NullEmulation {
-    fn inject(&mut self, event: InputEvent) -> Result<(), PlatformError> {
-        tracing::debug!(?event, "null emulation dropped event");
-        Ok(())
-    }
 }

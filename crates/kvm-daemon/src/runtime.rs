@@ -7,7 +7,7 @@
 use std::time::{Duration, Instant};
 
 use kvm_event::keycode::Hotkey;
-use kvm_platform::{InputCapture, InputEmulation};
+use kvm_platform::{CaptureEvent, EdgeInputCapture, GrabMask, InputInjector};
 use kvm_transport::{Connection, SendError};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -23,6 +23,7 @@ pub enum SessionOutcome {
     VersionMismatch(u16),
     SendQueueFull,
     CaptureClosed,
+    EscapeHotkey,
     Shutdown,
 }
 
@@ -36,8 +37,8 @@ pub async fn run_session<C, E>(
     mut shutdown: watch::Receiver<bool>,
 ) -> SessionOutcome
 where
-    C: InputCapture,
-    E: InputEmulation,
+    C: EdgeInputCapture,
+    E: InputInjector,
 {
     if *shutdown.borrow() {
         return SessionOutcome::Shutdown;
@@ -66,11 +67,22 @@ where
 
             ev = capture.next_event() => {
                 match ev {
-                    Ok(ev) => {
+                    Ok(CaptureEvent::Input(ev)) => {
                         let actions = session.on_local_input(ev, Instant::now());
                         if let Some(outcome) = apply_actions(&mut session, actions, &conn, capture, emulation) {
                             return outcome;
                         }
+                    }
+                    Ok(CaptureEvent::EscapeHotkeyTriggered) => {
+                        warn!("escape hotkey triggered; releasing grabs and all keys");
+                        cleanup(&mut session, capture, emulation);
+                        return SessionOutcome::EscapeHotkey;
+                    }
+                    Ok(CaptureEvent::EdgeCrossed { edge_id, screen_id, edge, norm_pos_milli }) => {
+                        debug!(%edge_id, %screen_id, ?edge, norm_pos_milli, "shared edge crossed (multi-device routing not active in 1:1 session)");
+                    }
+                    Ok(CaptureEvent::LocalActivity) => {
+                        debug!("local physical input activity observed");
                     }
                     Err(e) => {
                         warn!(error = %e, "input capture stopped");
@@ -120,8 +132,8 @@ fn apply_actions<C, E>(
     emulation: &mut E,
 ) -> Option<SessionOutcome>
 where
-    C: InputCapture,
-    E: InputEmulation,
+    C: EdgeInputCapture,
+    E: InputInjector,
 {
     for action in actions {
         match action {
@@ -141,8 +153,9 @@ where
                 }
             }
             Action::SetGrab(grab) => {
-                if let Err(e) = capture.set_grab(grab) {
-                    warn!(error = %e, grab, "failed to toggle device grab");
+                let mask = if grab { GrabMask::BOTH } else { GrabMask::NONE };
+                if let Err(e) = capture.set_grab_mask(mask) {
+                    warn!(error = %e, ?mask, "failed to update device grab mask");
                 }
             }
             Action::Disconnect(reason) => {
@@ -159,8 +172,8 @@ where
 
 fn cleanup<C, E>(session: &mut Session, capture: &mut C, emulation: &mut E)
 where
-    C: InputCapture,
-    E: InputEmulation,
+    C: EdgeInputCapture,
+    E: InputInjector,
 {
     for action in session.on_disconnect() {
         match action {
@@ -170,11 +183,15 @@ where
                 }
             }
             Action::SetGrab(grab) => {
-                if let Err(e) = capture.set_grab(grab) {
-                    warn!(error = %e, grab, "cleanup ungrab failed");
+                let mask = if grab { GrabMask::BOTH } else { GrabMask::NONE };
+                if let Err(e) = capture.set_grab_mask(mask) {
+                    warn!(error = %e, ?mask, "cleanup grab mask update failed");
                 }
             }
             Action::Send(_) | Action::Disconnect(_) => {}
         }
+    }
+    if let Err(e) = emulation.release_all() {
+        warn!(error = %e, "failed to release all injected keys/buttons during cleanup");
     }
 }

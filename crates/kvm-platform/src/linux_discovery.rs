@@ -51,7 +51,12 @@ fn is_real_mouse(dev: &Device) -> bool {
 }
 
 fn is_our_virtual_device(dev: &Device) -> bool {
-    dev.name().is_some_and(|n| n.starts_with(VIRTUAL_PREFIX))
+    dev.name().is_some_and(is_virtual_device_name)
+}
+
+/// 判断设备名是否属于 EdgeKVM 自己创建的虚拟设备（防自捕获回环）。
+pub(crate) fn is_virtual_device_name(name: &str) -> bool {
+    name.starts_with(VIRTUAL_PREFIX)
 }
 
 /// 检查 `/dev/uinput` 与 `/dev/input/event*` 权限并枚举可用键鼠。
@@ -160,4 +165,19 @@ fn open_single(path: &Path) -> Result<Device, PlatformError> {
         }
         _ => PlatformError::Io(e),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_capture_filter_matches_only_edgekvm_virtual_devices() {
+        assert!(is_virtual_device_name("EdgeKVM Virtual Keyboard"));
+        assert!(is_virtual_device_name("EdgeKVM Virtual Mouse"));
+        assert!(is_virtual_device_name("EdgeKVM "));
+        assert!(!is_virtual_device_name("Logitech USB Receiver"));
+        assert!(!is_virtual_device_name("edgekvm virtual keyboard"));
+        assert!(!is_virtual_device_name(""));
+    }
 }
