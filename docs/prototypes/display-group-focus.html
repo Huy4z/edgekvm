@@ -1,0 +1,3486 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EdgeKVM · 本机屏组与跨屏焦点一次性原型</title>
+<style>
+/* ============================================================
+   EdgeKVM 一次性交互原型（throwaway prototype）
+   单文件、零依赖。逻辑全部在 id="edgekvm-logic" 的脚本中，
+   页面只是薄壳。此文件不是生产代码。
+   ============================================================ */
+:root {
+  --bg: #070a0f;
+  --bg-2: #0a0f16;
+  --panel: #0d141d;
+  --panel-2: #101823;
+  --line: rgba(148, 163, 184, 0.16);
+  --line-strong: rgba(148, 163, 184, 0.28);
+  --text: #e2e8f0;
+  --text-2: #b8c5d6;
+  --muted: #7f90a6;
+  --dim: #5b6b80;
+  --accent: #22d3ee;
+  --accent-soft: rgba(34, 211, 238, 0.12);
+  --portal: #fbbf24;
+  --portal-soft: rgba(251, 191, 36, 0.12);
+  --green: #34d399;
+  --red: #f87171;
+  --violet: #a78bfa;
+  --blue: #60a5fa;
+  --sans: "Segoe UI", "Noto Sans SC", "Noto Sans CJK SC", "PingFang SC", "Microsoft YaHei", "WenQuanYi Micro Hei", sans-serif;
+  --mono: "JetBrains Mono", "SFMono-Regular", "Cascadia Code", "DejaVu Sans Mono", Consolas, "Liberation Mono", "Noto Sans SC", monospace;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-family: var(--sans);
+  font-size: 13px;
+  line-height: 1.45;
+  background:
+    radial-gradient(1100px 560px at 12% -12%, rgba(34, 211, 238, 0.08), transparent 62%),
+    radial-gradient(900px 620px at 104% 110%, rgba(251, 191, 36, 0.045), transparent 60%),
+    var(--bg);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+button { font: inherit; color: inherit; -webkit-tap-highlight-color: transparent; }
+button:focus-visible { outline: 2px solid rgba(34, 211, 238, 0.85); outline-offset: 2px; }
+::selection { background: rgba(34, 211, 238, 0.28); color: #fff; }
+* { scrollbar-width: thin; scrollbar-color: #27374a transparent; }
+*::-webkit-scrollbar { width: 7px; height: 7px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb { background: #27374a; border-radius: 8px; }
+*::-webkit-scrollbar-thumb:hover { background: #354961; }
+kbd {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 17px; height: 17px; padding: 0 4px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  border-bottom-color: rgba(148, 163, 184, 0.4);
+  border-radius: 4px;
+  background: rgba(8, 12, 18, 0.88);
+  color: #cbd5e1;
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+/* ---------- app frame ---------- */
+.app {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 1920px;
+  height: 100vh;
+  height: 100dvh;
+  margin: 0 auto;
+}
+
+/* ---------- topbar ---------- */
+.topbar {
+  flex: 0 0 auto;
+  height: 42px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--line);
+  background: linear-gradient(180deg, rgba(9, 13, 20, 0.95), rgba(8, 12, 18, 0.8));
+}
+.brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.brand-mark {
+  width: 26px; height: 26px; flex: none;
+  display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr; gap: 2px;
+  padding: 3px; border: 1px solid rgba(34, 211, 238, 0.35); border-radius: 6px;
+  background: rgba(34, 211, 238, 0.06);
+}
+.brand-mark i { display: block; border-radius: 2px; background: rgba(148, 163, 184, 0.28); }
+.brand-mark i.on { background: var(--accent); box-shadow: 0 0 8px rgba(34, 211, 238, 0.5); }
+.brand-text { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.brand-name { font-size: 14px; font-weight: 750; letter-spacing: 0.01em; color: #f8fafc; white-space: nowrap; }
+.brand-name span { color: var(--accent); }
+.brand-sub { color: var(--muted); font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.top-chips { display: flex; align-items: center; gap: 6px; flex: none; }
+.chip {
+  height: 22px; padding: 0 8px; display: inline-flex; align-items: center; gap: 5px;
+  border: 1px solid var(--line); border-radius: 6px;
+  background: rgba(14, 20, 29, 0.7); color: var(--text-2);
+  font-size: 10px; font-weight: 600; white-space: nowrap;
+}
+.chip-dot { width: 5px; height: 5px; border-radius: 50%; background: var(--green); box-shadow: 0 0 7px rgba(52, 211, 153, 0.8); }
+.chip-warn { color: #fde68a; border-color: rgba(251, 191, 36, 0.28); background: rgba(33, 25, 8, 0.55); }
+
+/* ---------- question banner ---------- */
+.question-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 8px 16px 0;
+  padding: 8px 11px;
+  border: 1px solid rgba(251, 191, 36, 0.26);
+  border-left: 3px solid var(--portal);
+  border-radius: 9px;
+  background: linear-gradient(90deg, rgba(251, 191, 36, 0.07), rgba(13, 20, 29, 0.78) 55%);
+}
+.q-tag {
+  flex: none; margin-top: 1px; padding: 2px 7px; border-radius: 5px;
+  background: rgba(251, 191, 36, 0.14); border: 1px solid rgba(251, 191, 36, 0.3);
+  color: #fcd34d; font-size: 10px; font-weight: 700; letter-spacing: 0.02em; white-space: nowrap;
+}
+.q-text { margin: 0; font-size: 11.8px; line-height: 1.6; color: var(--text-2); }
+.q-text strong { color: #f8fafc; font-weight: 700; }
+.q-text .hl-amber { color: #fde68a; }
+.q-text .hl-cyan { color: #a5f3fc; }
+
+/* ---------- controls ---------- */
+.controls {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 9px;
+  padding: 7px 16px;
+  margin-top: 6px;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  background: rgba(10, 15, 22, 0.72);
+}
+.ctrl-group { display: inline-flex; align-items: center; gap: 4px; }
+.ctrl-label { font-size: 10px; color: var(--dim); letter-spacing: 0.03em; margin-right: 1px; white-space: nowrap; }
+.ctrl-sep { width: 1px; height: 18px; background: var(--line); flex: none; }
+.btn {
+  height: 25px; padding: 0 8px;
+  display: inline-flex; align-items: center; gap: 5px;
+  border: 1px solid var(--line); border-radius: 6px;
+  background: rgba(15, 22, 32, 0.9);
+  color: var(--text-2);
+  font-size: 11px; font-weight: 600; white-space: nowrap;
+  cursor: pointer; transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+.btn:hover { background: rgba(23, 34, 48, 0.95); border-color: var(--line-strong); color: #f1f5f9; }
+.btn:active { transform: translateY(0.5px); }
+.btn.is-active { border-color: rgba(34, 211, 238, 0.6); background: rgba(34, 211, 238, 0.14); color: #a5f3fc; box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.08) inset; }
+.btn.is-amber { border-color: rgba(251, 191, 36, 0.62); background: rgba(251, 191, 36, 0.14); color: #fde68a; }
+.btn.is-danger { border-color: rgba(248, 113, 113, 0.35); color: #fca5a5; background: rgba(40, 14, 16, 0.55); }
+.btn.is-danger:hover { border-color: rgba(248, 113, 113, 0.65); background: rgba(60, 18, 22, 0.7); }
+.btn.is-offline { border-color: rgba(100, 116, 139, 0.3); background: rgba(20, 26, 34, 0.7); color: #64748b; text-decoration: line-through; }
+.btn.is-ghost { color: var(--muted); }
+.btn .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--green); box-shadow: 0 0 6px rgba(52, 211, 153, 0.75); flex: none; }
+.btn.is-offline .dot { background: #64748b; box-shadow: none; }
+.btn-mode { padding: 0 11px; height: 27px; font-size: 11.5px; }
+.btn-mode.is-active { border-color: rgba(34, 211, 238, 0.7); background: rgba(34, 211, 238, 0.16); color: #d5f7ff; }
+.btn-mode.is-active.is-arrange { border-color: rgba(251, 191, 36, 0.65); background: rgba(251, 191, 36, 0.14); color: #fef3c7; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; padding: 2px; background: rgba(8, 12, 18, 0.65); gap: 2px; }
+.btn kbd { height: 16px; min-width: 16px; font-size: 8.5px; }
+.btn-sm { height: 23px; font-size: 10.5px; padding: 0 7px; }
+
+/* ---------- main workspace ---------- */
+.workspace {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 332px;
+  gap: 10px;
+  padding: 9px 16px 7px;
+  overflow: hidden;
+}
+.stage-col { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 5px; }
+.stage-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #070b11;
+  overflow: hidden;
+  box-shadow: inset 0 0 70px rgba(0, 0, 0, 0.45), 0 10px 30px rgba(0, 0, 0, 0.25);
+}
+#stage { position: absolute; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+.stage-wrap[data-mode="experience"] #stage { cursor: none; }
+.stage-wrap[data-mode="arrange"] #stage { cursor: default; }
+.stage-wrap[data-mode="arrange"] #stage.can-grab { cursor: grab; }
+.stage-wrap[data-mode="arrange"] #stage.is-dragging { cursor: grabbing; }
+.stage-hud {
+  position: absolute; top: 8px; left: 10px; right: 10px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  pointer-events: none;
+}
+.hud-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgba(7, 11, 17, 0.82);
+  color: var(--text-2);
+  font-size: 10px; line-height: 1.3;
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+.hud-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
+.stage-wrap[data-mode="arrange"] .hud-dot { background: var(--portal); box-shadow: 0 0 8px rgba(251, 191, 36, 0.8); }
+.stage-wrap[data-mode="experience"] .hud-dot { background: var(--accent); box-shadow: 0 0 8px rgba(34, 211, 238, 0.8); }
+.hud-legend { display: inline-flex; align-items: center; gap: 8px; font-size: 9.5px; color: var(--muted); }
+.hud-legend span { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.lg-swatch { width: 10px; height: 3px; border-radius: 2px; display: inline-block; }
+.lg-shared { background: var(--portal); box-shadow: 0 0 6px rgba(251, 191, 36, 0.8); }
+.lg-focus { background: var(--accent); }
+.lg-seam { background: transparent; border-top: 2px dashed #64748b; height: 0; }
+.stage-foot {
+  flex: none; min-height: 28px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  flex-wrap: wrap;
+  padding: 0 2px;
+}
+.foot-hint { font-size: 10px; color: var(--dim); line-height: 1.35; }
+.foot-hint b { color: var(--text-2); font-weight: 600; }
+.foot-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.foot-label { font-size: 9.5px; color: var(--dim); margin-right: 1px; }
+
+/* ---------- state panel ---------- */
+.side-panel {
+  min-height: 0;
+  display: flex; flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: rgba(13, 20, 29, 0.86);
+  overflow: hidden;
+}
+.panel-head {
+  flex: none;
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 8px 11px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(16, 24, 35, 0.72);
+}
+.panel-title { font-size: 11.5px; font-weight: 700; letter-spacing: 0.04em; color: #f1f5f9; display: flex; align-items: center; gap: 6px; }
+.panel-title i { width: 6px; height: 6px; border-radius: 50%; background: var(--green); box-shadow: 0 0 7px rgba(52, 211, 153, 0.8); display: inline-block; }
+.panel-sub { font-size: 9.5px; color: var(--dim); }
+.panel-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 7px 10px 9px; display: flex; flex-direction: column; gap: 6px; }
+.summary-box {
+  border: 1px solid rgba(34, 211, 238, 0.22);
+  background: linear-gradient(135deg, rgba(34, 211, 238, 0.07), rgba(251, 191, 36, 0.04));
+  border-radius: 8px; padding: 6px 8px;
+}
+.summary-label { font-size: 9.5px; color: var(--muted); letter-spacing: 0.04em; margin-bottom: 2px; }
+.summary-text { margin: 0; font-size: 10.8px; line-height: 1.45; color: #e6f4f8; overflow-wrap: anywhere; }
+.kv-group { display: flex; flex-direction: column; }
+.kv {
+  display: grid; grid-template-columns: 102px minmax(0, 1fr); gap: 7px;
+  padding: 3px 0; border-bottom: 1px dashed rgba(148, 163, 184, 0.1);
+  font-size: 10.5px; line-height: 1.42;
+}
+.kv:last-child { border-bottom: 0; }
+.kv .k { color: var(--muted); }
+.kv .v { color: var(--text); overflow-wrap: anywhere; }
+.v.amber { color: #fde68a; font-weight: 600; }
+.v.cyan { color: #a5f3fc; font-weight: 600; }
+.v.green { color: #86efac; }
+.v.red { color: #fca5a5; font-weight: 600; }
+.v.dim { color: var(--muted); }
+.v .sub { display: block; color: var(--muted); font-weight: 400; font-size: 9.6px; margin-top: 1px; }
+.sep-badge {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 700;
+}
+.sep-badge.yes { background: rgba(251, 191, 36, 0.14); border: 1px solid rgba(251, 191, 36, 0.4); color: #fde68a; }
+.sep-badge.no { background: rgba(52, 211, 153, 0.12); border: 1px solid rgba(52, 211, 153, 0.32); color: #a7f3d0; }
+.edges-box { border-top: 1px solid var(--line); padding-top: 5px; }
+.edges-title { display: flex; align-items: center; justify-content: space-between; font-size: 10.5px; color: var(--muted); margin-bottom: 5px; }
+.edges-title b { color: #fde68a; font-size: 11px; }
+.edge-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.edge-list li {
+  padding: 3px 6px; border-radius: 6px;
+  border-left: 2px solid rgba(251, 191, 36, 0.75);
+  background: rgba(251, 191, 36, 0.06);
+  color: var(--text-2); font-size: 10px; line-height: 1.42;
+  overflow-wrap: anywhere;
+}
+.edge-list li .edge-meta { color: var(--muted); font-size: 9.2px; display: block; }
+.edge-list li.empty { border-left-color: rgba(100, 116, 139, 0.5); background: rgba(100, 116, 139, 0.07); color: var(--muted); }
+.online-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.online-chip { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line); font-size: 10px; color: var(--text-2); }
+.online-chip i { width: 5px; height: 5px; border-radius: 50%; background: var(--green); display: inline-block; }
+.online-chip.off { color: #64748b; border-color: rgba(100, 116, 139, 0.3); background: rgba(20, 26, 34, 0.5); }
+.online-chip.off i { background: #64748b; }
+
+/* ---------- walkthrough ---------- */
+.walkthrough { flex: 0 0 auto; padding: 0 16px 10px; }
+.walk-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: linear-gradient(180deg, rgba(14, 21, 31, 0.9), rgba(10, 15, 22, 0.82));
+  padding: 7px 10px 8px;
+  display: flex; flex-direction: column; gap: 5px;
+}
+.walk-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.tabs { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.tab-btn {
+  height: 24px; padding: 0 9px;
+  border: 1px solid var(--line); border-radius: 6px;
+  background: rgba(15, 22, 32, 0.8); color: var(--muted);
+  font-size: 10.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
+}
+.tab-btn:hover { color: var(--text); border-color: var(--line-strong); }
+.tab-btn.is-active { border-color: rgba(34, 211, 238, 0.65); background: rgba(34, 211, 238, 0.13); color: #d5f7ff; }
+.walk-progress { font-size: 10px; color: var(--dim); white-space: nowrap; }
+.walk-desc { margin: 0; font-size: 10.8px; line-height: 1.5; color: var(--text-2); }
+.walk-desc b { color: #f1f5f9; font-weight: 600; }
+.steps { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.step-btn {
+  min-height: 25px; height: auto; padding: 4px 8px;
+  display: inline-flex; align-items: center; gap: 4px;
+  border: 1px solid var(--line); border-radius: 6px;
+  background: rgba(15, 22, 32, 0.86); color: var(--text-2);
+  font-size: 10.5px; font-weight: 600; text-align: left; line-height: 1.3;
+  cursor: pointer;
+}
+.step-btn:hover { border-color: rgba(34, 211, 238, 0.45); color: #f1f5f9; background: rgba(22, 33, 47, 0.95); }
+.step-btn.is-next { border-color: rgba(34, 211, 238, 0.75); background: rgba(34, 211, 238, 0.13); color: #d9f8ff; box-shadow: 0 0 0 1px rgba(34, 211, 238, 0.08) inset; }
+.step-btn.is-done { border-color: rgba(52, 211, 153, 0.45); color: #a7f3d0; background: rgba(10, 35, 29, 0.55); }
+.step-btn .step-mark { font-family: var(--mono); font-size: 9px; color: var(--dim); }
+.step-btn.is-next .step-mark { color: #67e8f9; }
+.step-btn.is-done .step-mark { color: #34d399; }
+.step-btn.is-hint { border-style: dashed; }
+.walk-note { font-size: 9.5px; color: var(--dim); }
+
+/* ---------- responsive ---------- */
+@media (max-width: 1080px) {
+  body { overflow: auto; }
+  .app { height: auto; min-height: 100vh; }
+  .workspace { grid-template-columns: 1fr; overflow: visible; }
+  .stage-wrap { height: 480px; flex: none; }
+  .side-panel { max-height: 420px; }
+}
+@media (max-width: 760px) {
+  .topbar { height: auto; padding: 8px 12px; flex-wrap: wrap; }
+  .brand-sub { display: none; }
+  .question-banner { margin: 8px 12px 0; }
+  .controls { padding: 7px 12px; }
+  .workspace { padding: 8px 12px 6px; }
+  .walkthrough { padding: 0 12px 10px; }
+  .stage-wrap { height: 400px; }
+}
+</style>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true"><i class="on"></i><i></i><i></i><i class="on"></i></div>
+      <div class="brand-text">
+        <div class="brand-name">EdgeKVM <span>· 本机屏组与跨屏焦点原型</span></div>
+        <div class="brand-sub">一次性交互原型 · 逻辑在纯函数模块中 · 双击即可运行</div>
+      </div>
+    </div>
+    <div class="top-chips">
+      <span class="chip"><span class="chip-dot"></span><span id="onlineCountChip">3 / 3 台设备在线</span></span>
+      <span class="chip chip-warn">一次性原型 · 非生产代码</span>
+    </div>
+  </header>
+
+  <section class="question-banner" aria-label="本原型验证的问题">
+    <span class="q-tag">这个一次性原型验证什么？</span>
+    <p class="q-text">
+      本原型验证刚体<strong>本机屏组</strong>（如倒 T 形横屏 + 竖屏）整体拖拽、凹槽磁吸贴边、禁止重叠与精准高亮<span class="hl-amber"><strong>共享边</strong></span>。它同时验证默认「点击切换<strong class="hl-cyan">焦点屏幕</strong>」与「跟随<strong class="hl-amber">鼠标所在屏</strong>」下，滑过<strong>共享边</strong>、滚轮、键盘打字、点击切焦和<strong>焦点锁定</strong>的真实手感。
+    </p>
+  </section>
+
+  <section class="controls" id="controls" aria-label="自由操作区">
+    <div class="ctrl-group">
+      <span class="ctrl-label">主舞台模式</span>
+      <div class="seg" role="group" aria-label="主舞台模式">
+        <button class="btn btn-mode is-arrange is-active" id="modeArrange" data-mode="arrange" type="button">拖拽全局排布</button>
+        <button class="btn btn-mode" id="modeExperience" data-mode="experience" type="button">体验跨屏与焦点</button>
+      </div>
+    </div>
+    <span class="ctrl-sep"></span>
+    <div class="ctrl-group">
+      <span class="ctrl-label">焦点模式</span>
+      <div class="seg" role="group" aria-label="焦点模式">
+        <button class="btn btn-sm is-active" id="fmClick" data-focus-mode="click" type="button">点击切换焦点屏幕</button>
+        <button class="btn btn-sm" id="fmFollow" data-focus-mode="follow" type="button">跟随鼠标所在屏</button>
+      </div>
+    </div>
+    <span class="ctrl-sep"></span>
+    <div class="ctrl-group">
+      <button class="btn" id="btnFocusLock" type="button">焦点锁定：关</button>
+      <button class="btn" id="btnEdgeBuffer" type="button">边缘缓冲：关</button>
+      <button class="btn" id="btnExternal" type="button">拔掉倒 T 顶部竖屏</button>
+    </div>
+    <span class="ctrl-sep"></span>
+    <div class="ctrl-group" id="onlineGroup">
+      <span class="ctrl-label">切换设备离线/在线</span>
+    </div>
+    <span class="ctrl-sep"></span>
+    <div class="ctrl-group">
+      <button class="btn is-danger" id="btnEscape" type="button" title="Ctrl+Alt+Backspace">紧急逃生 <kbd>Ctrl+Alt+Backspace</kbd></button>
+      <button class="btn" id="btnReset" type="button">重置排布</button>
+    </div>
+    <span class="ctrl-sep"></span>
+    <div class="ctrl-group" id="shortcutGroup">
+      <span class="ctrl-label">快捷键直切</span>
+    </div>
+    <div class="ctrl-group">
+      <button class="btn btn-sm is-ghost" id="btnShortcutMove" type="button">直切时移动鼠标：开</button>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <section class="stage-col">
+      <div class="stage-wrap" id="stageWrap" data-mode="arrange">
+        <canvas id="stage" tabindex="0" aria-label="EdgeKVM 全局排布与跨屏体验舞台">当前浏览器不支持 Canvas。</canvas>
+        <div class="stage-hud">
+          <div class="hud-pill"><span class="hud-dot"></span><span id="hudModeText">拖拽全局排布：抓住任意本机屏组整体移动，磁吸贴边，禁止重叠</span></div>
+          <div class="hud-pill hud-legend">
+            <span><i class="lg-swatch lg-shared"></i>共享边</span>
+            <span><i class="lg-swatch lg-focus"></i>焦点屏幕</span>
+            <span><i class="lg-swatch lg-seam"></i>内接缝（不发光）</span>
+          </div>
+        </div>
+      </div>
+      <div class="stage-foot">
+        <div class="foot-hint" id="footHint">在画布上按住任意<strong>本机屏组</strong>拖动；松手后贴在别的<strong>设备</strong>边缘即生成高亮<strong>共享边</strong>。</div>
+        <div class="foot-actions">
+          <span class="foot-label">快速输入到焦点屏幕</span>
+          <button class="btn btn-sm" id="btnSample1" type="button">输入示例文本</button>
+          <button class="btn btn-sm" id="btnSample2" type="button">追加一行</button>
+          <button class="btn btn-sm is-ghost" id="btnClearText" type="button">清空焦点屏幕</button>
+        </div>
+      </div>
+    </section>
+
+    <aside class="side-panel" aria-label="当前状态面板">
+      <div class="panel-head">
+        <div class="panel-title"><i></i>当前状态</div>
+        <div class="panel-sub">每次操作后实时刷新</div>
+      </div>
+      <div class="panel-scroll" id="panelScroll"></div>
+    </aside>
+  </main>
+
+  <section class="walkthrough" aria-label="引导式场景">
+    <div class="walk-card">
+      <div class="walk-top">
+        <div class="tabs" id="scenarioTabs" role="tablist" aria-label="引导场景"></div>
+        <div class="walk-progress" id="walkProgress"></div>
+      </div>
+      <p class="walk-desc" id="walkDesc"></p>
+      <div class="steps" id="walkSteps"></div>
+      <div class="walk-note" id="walkNote">点击任意步骤按钮即可从干净状态执行到该步骤；切换到场景标签或点「重播本场景」也会重置到干净初始状态。</div>
+    </div>
+  </section>
+</div>
+
+<!-- ============================================================
+     纯逻辑模块：零 document / DOM 调用，可直接抽离进 Rust 对应状态机
+     exports: window.EdgeKvmLogic
+     ============================================================ -->
+<script id="edgekvm-logic">
+(function (global) {
+  'use strict';
+
+  /* ============================================================
+     常量与纯数据定义（不接触页面或浏览器界面）
+     ============================================================ */
+  const TOUCH_EPS = 0.5;             // 边缘贴合判定容差
+  const OVERLAP_EPS = 0.01;          // 严格重叠判定阈值（相切不算重叠）
+  const MIN_OVERLAP = 24;            // 共享边最小重合长度（角碰不生成共享边）
+  const EDGE_BUFFER_THRESHOLD = 14;  // 边缘缓冲需要额外推入的距离
+  const INWARD_OFFSET = 2;           // 跨屏落点向目标屏幕内部的偏移
+  const CORNER_SNAP_LIMIT = 12;      // 轻微角对齐吸附距离
+
+  const SIDE_LABELS = { left: '左侧', right: '右侧', top: '上侧', bottom: '下侧' };
+  const SHORTCUT_ORDER = ['ubuntu-main', 'win-desk', 'ubuntu-side'];
+
+  // 逻辑尺寸单位：1 单位 ≈ 10 逻辑像素（按系统缩放折算后的视觉尺寸）
+  const DEVICE_SPECS = [
+    {
+      id: 'ubuntu-main',
+      name: 'Ubuntu 主力本',
+      color: '#7dd3fc',
+      x: 0,
+      y: 0,
+      primaryScreenId: 'ubuntu-main-bottom',
+      screens: [
+        {
+          id: 'ubuntu-main-top', label: '顶部竖屏', x: 74, y: 0, w: 108, h: 120,
+          physicalText: '1080×1920 @150%', scale: 1.5, kind: 'external'
+        },
+        {
+          id: 'ubuntu-main-bottom', label: '底部横屏', x: 0, y: 120, w: 256, h: 144,
+          physicalText: '4K 3840×2160 @150%', scale: 1.5, kind: 'internal'
+        }
+      ]
+    },
+    {
+      id: 'win-desk',
+      name: 'Windows 工作站',
+      color: '#a78bfa',
+      x: 256,
+      y: 138,
+      primaryScreenId: 'win-desk-screen',
+      screens: [
+        {
+          id: 'win-desk-screen', label: '单屏', x: 0, y: 0, w: 192, h: 108,
+          physicalText: '1920×1080 @100%', scale: 1.0, kind: 'single'
+        }
+      ]
+    },
+    {
+      id: 'ubuntu-side',
+      name: 'Ubuntu 副机',
+      color: '#34d399',
+      x: -160,
+      y: 142,
+      primaryScreenId: 'ubuntu-side-screen',
+      screens: [
+        {
+          id: 'ubuntu-side-screen', label: '单屏', x: 0, y: 0, w: 160, h: 100,
+          physicalText: '2560×1600 @160%', scale: 1.6, kind: 'single'
+        }
+      ]
+    }
+  ];
+
+  const INITIAL_SCREEN_TEXTS = {
+    'ubuntu-main-bottom': [
+      'Ubuntu 主力本 · 底部横屏',
+      '4K @150%（逻辑 256×144）',
+      '',
+      '[焦点屏幕输入区]',
+      '在「点击切换焦点屏幕」模式下，',
+      '键盘输入只进入当前焦点屏幕。',
+      '鼠标可以先去别的设备滚动滚轮。',
+      '点击本屏可把焦点屏幕切回来。',
+      '也试试 Alt+1 快捷键直切。'
+    ].join('\n'),
+    'ubuntu-main-top': [
+      '顶部竖屏（外接竖屏）',
+      '1080×1920 @150%',
+      '',
+      '[外接竖屏]',
+      '拔掉它：自动变单屏',
+      '邻屏与共享边自动修正',
+      '插回它：按记忆还原',
+      '与底部横屏是内接缝',
+      '永远不生成共享边'
+    ].join('\n'),
+    'win-desk-screen': [
+      'Windows 工作站',
+      '1080p @100%（逻辑 192×108）',
+      '',
+      '[单屏本机屏组]',
+      '滚轮滚动只影响鼠标所在屏。',
+      '点击本屏可切换焦点屏幕。',
+      '把本机屏组拖进倒 T 形凹槽，',
+      '会同时吸附竖屏与底部横屏。',
+      '拖开悬空后共享边为 0 条。'
+    ].join('\n'),
+    'ubuntu-side-screen': [
+      'Ubuntu 副机',
+      '2560×1600 @160%',
+      '',
+      '[单屏本机屏组]',
+      '初始贴在 Ubuntu 主力本左侧。',
+      '按 Alt+3 可直切焦点屏幕。',
+      '把本机屏组拖开就悬空，',
+      '不产生任何共享边。'
+    ].join('\n')
+  };
+
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+  /* ============================================================
+     设备 / 屏幕几何
+     ============================================================ */
+  function createInitialDevices() {
+    return DEVICE_SPECS.map(function (spec) {
+      return {
+        id: spec.id,
+        name: spec.name,
+        color: spec.color,
+        x: spec.x,
+        y: spec.y,
+        online: true,
+        externalPlugged: true,
+        primaryScreenId: spec.primaryScreenId,
+        screens: spec.screens.map(function (s) { return Object.assign({}, s); }),
+        layoutAnchors: {}
+      };
+    });
+  }
+
+  function getVisibleScreenDefs(device) {
+    return device.screens.filter(function (s) {
+      return !(s.kind === 'external' && device.externalPlugged === false);
+    });
+  }
+
+  function getComboKey(device) {
+    const ids = getVisibleScreenDefs(device).map(function (s) { return s.id; }).sort();
+    return device.id + '[' + ids.join('+') + ']';
+  }
+
+  // 返回某台设备当前可见屏幕在全局排布中的世界坐标矩形
+  function getDeviceRects(device) {
+    return getVisibleScreenDefs(device).map(function (s) {
+      return {
+        screenId: s.id,
+        deviceId: device.id,
+        deviceName: device.name,
+        label: s.label,
+        x: device.x + s.x,
+        y: device.y + s.y,
+        w: s.w,
+        h: s.h,
+        physicalText: s.physicalText,
+        scale: s.scale,
+        kind: s.kind
+      };
+    });
+  }
+
+  function _rectsBounds(rects) {
+    let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+    for (const r of rects) {
+      x1 = Math.min(x1, r.x);
+      y1 = Math.min(y1, r.y);
+      x2 = Math.max(x2, r.x + r.w);
+      y2 = Math.max(y2, r.y + r.h);
+    }
+    if (!isFinite(x1)) return null;
+    return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+  }
+
+  function getDeviceBounds(device) {
+    return _rectsBounds(getDeviceRects(device));
+  }
+
+  function getScreenInfo(devices, screenId) {
+    for (const device of devices) {
+      for (const screen of device.screens) {
+        if (screen.id === screenId) {
+          const rect = getDeviceRects(device).find(function (r) { return r.screenId === screenId; }) || null;
+          return {
+            device: device,
+            screen: screen,
+            rect: rect,
+            deviceId: device.id,
+            screenId: screen.id,
+            label: screen.label,
+            fullName: device.name + ' · ' + screen.label
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  function getScreenAt(devices, x, y) {
+    for (const device of devices) {
+      if (!device.online) continue;
+      for (const rect of getDeviceRects(device)) {
+        if (x >= rect.x && x <= rect.x + rect.w && y >= rect.y && y <= rect.y + rect.h) return rect;
+      }
+    }
+    return null;
+  }
+
+  function _overlaps(a, b) {
+    return Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x) > OVERLAP_EPS &&
+           Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) > OVERLAP_EPS;
+  }
+
+  function _overlapsAny(rects, obstacles) {
+    for (const m of rects) {
+      for (const o of obstacles) {
+        if (_overlaps(m, o)) return true;
+      }
+    }
+    return false;
+  }
+
+  function _recordAnchor(device) {
+    if (!device.layoutAnchors) device.layoutAnchors = {};
+    device.layoutAnchors[getComboKey(device)] = { x: device.x, y: device.y };
+  }
+
+  /* ============================================================
+     共享边计算
+     - 仅不同在线设备之间
+     - 同设备内部接缝永不生成共享边
+     - 角碰或重合长度小于 minOverlap 不生成共享边
+     ============================================================ */
+  function _makeEdge(axis, pos, x1, y1, x2, y2, a, sideA, b, sideB) {
+    return {
+      id: axis + ':' + a.screenId + '~' + b.screenId + '@' + pos.toFixed(2),
+      axis: axis,
+      pos: pos,
+      x1: x1,
+      y1: y1,
+      x2: x2,
+      y2: y2,
+      length: axis === 'v' ? (y2 - y1) : (x2 - x1),
+      screenA: { deviceId: a.deviceId, screenId: a.screenId, label: a.label, side: sideA },
+      screenB: { deviceId: b.deviceId, screenId: b.screenId, label: b.label, side: sideB },
+      deviceIdA: a.deviceId,
+      deviceIdB: b.deviceId
+    };
+  }
+
+  function computeSharedEdges(devices, minOverlap) {
+    if (minOverlap === undefined) minOverlap = MIN_OVERLAP;
+    const items = [];
+    for (const device of devices) {
+      if (!device.online) continue;
+      for (const rect of getDeviceRects(device)) items.push(rect);
+    }
+    const edges = [];
+    for (let i = 0; i < items.length; i++) {
+      for (let j = i + 1; j < items.length; j++) {
+        const a = items[i];
+        const b = items[j];
+        if (a.deviceId === b.deviceId) continue;
+
+        // 垂直方向紧贴：a 在左 / b 在右
+        if (Math.abs((a.x + a.w) - b.x) <= TOUCH_EPS) {
+          const y1 = Math.max(a.y, b.y);
+          const y2 = Math.min(a.y + a.h, b.y + b.h);
+          if (y2 - y1 >= minOverlap - 1e-6) {
+            const pos = ((a.x + a.w) + b.x) / 2;
+            edges.push(_makeEdge('v', pos, pos, y1, pos, y2, a, 'right', b, 'left'));
+          }
+        } else if (Math.abs((b.x + b.w) - a.x) <= TOUCH_EPS) {
+          const y1 = Math.max(a.y, b.y);
+          const y2 = Math.min(a.y + a.h, b.y + b.h);
+          if (y2 - y1 >= minOverlap - 1e-6) {
+            const pos = ((b.x + b.w) + a.x) / 2;
+            edges.push(_makeEdge('v', pos, pos, y1, pos, y2, a, 'left', b, 'right'));
+          }
+        }
+
+        // 水平方向紧贴：a 在上 / b 在下
+        if (Math.abs((a.y + a.h) - b.y) <= TOUCH_EPS) {
+          const x1 = Math.max(a.x, b.x);
+          const x2 = Math.min(a.x + a.w, b.x + b.w);
+          if (x2 - x1 >= minOverlap - 1e-6) {
+            const pos = ((a.y + a.h) + b.y) / 2;
+            edges.push(_makeEdge('h', pos, x1, pos, x2, pos, a, 'bottom', b, 'top'));
+          }
+        } else if (Math.abs((b.y + b.h) - a.y) <= TOUCH_EPS) {
+          const x1 = Math.max(a.x, b.x);
+          const x2 = Math.min(a.x + a.w, b.x + b.w);
+          if (x2 - x1 >= minOverlap - 1e-6) {
+            const pos = ((b.y + b.h) + a.y) / 2;
+            edges.push(_makeEdge('h', pos, x1, pos, x2, pos, a, 'top', b, 'bottom'));
+          }
+        }
+      }
+    }
+    return edges;
+  }
+
+  /* ============================================================
+     磁吸贴边 + 禁止重叠
+     ============================================================ */
+  function _sharedEdgesForMoving(movingDevice, x, y, allDevices) {
+    const merged = allDevices.map(function (d) {
+      return d.id === movingDevice.id ? Object.assign({}, movingDevice, { x: x, y: y }) : d;
+    });
+    const edges = computeSharedEdges(merged);
+    return edges.filter(function (e) {
+      return e.deviceIdA === movingDevice.id || e.deviceIdB === movingDevice.id;
+    });
+  }
+
+  function _resolveOverlapPosition(movingDevice, startX, startY, allDevices) {
+    const relRects = getDeviceRects(Object.assign({}, movingDevice, { x: 0, y: 0 }));
+    const otherRects = [];
+    for (const d of allDevices) {
+      if (d.id === movingDevice.id) continue;
+      for (const r of getDeviceRects(d)) otherRects.push(r);
+    }
+    let x = startX;
+    let y = startY;
+    let pushed = false;
+    for (let iter = 0; iter < 64; iter++) {
+      let found = null;
+      for (const rr of relRects) {
+        const m = Object.assign({}, rr, { x: rr.x + x, y: rr.y + y });
+        for (const o of otherRects) {
+          if (_overlaps(m, o)) {
+            const ovX = Math.min(m.x + m.w, o.x + o.w) - Math.max(m.x, o.x);
+            const ovY = Math.min(m.y + m.h, o.y + o.h) - Math.max(m.y, o.y);
+            found = { m: m, o: o, ovX: ovX, ovY: ovY };
+            break;
+          }
+        }
+        if (found) break;
+      }
+      if (!found) break;
+      const m = found.m;
+      const o = found.o;
+      const mcx = m.x + m.w / 2;
+      const mcy = m.y + m.h / 2;
+      const ocx = o.x + o.w / 2;
+      const ocy = o.y + o.h / 2;
+      if (found.ovX <= found.ovY) {
+        const dir = mcx < ocx ? -1 : (mcx > ocx ? 1 : -1);
+        x += dir * found.ovX;
+      } else {
+        const dir = mcy < ocy ? -1 : (mcy > ocy ? 1 : -1);
+        y += dir * found.ovY;
+      }
+      pushed = true;
+    }
+    const finalRects = relRects.map(function (r) { return Object.assign({}, r, { x: r.x + x, y: r.y + y }); });
+    return { x: x, y: y, pushed: pushed, stillOverlap: _overlapsAny(finalRects, otherRects) };
+  }
+
+  function snapAndResolveOverlap(movingDevice, targetAnchor, allDevices, snapDist) {
+    if (snapDist === undefined) snapDist = 18;
+    const anchor = { x: targetAnchor.x, y: targetAnchor.y };
+    const relRects = getDeviceRects(Object.assign({}, movingDevice, { x: 0, y: 0 }));
+    const otherDevices = allDevices.filter(function (d) { return d.id !== movingDevice.id; });
+    const obstacleRects = [];
+    const onlineObstacleRects = [];
+    for (const d of otherDevices) {
+      const rects = getDeviceRects(d);
+      for (const r of rects) {
+        obstacleRects.push(r);
+        if (d.online) onlineObstacleRects.push(r);
+      }
+    }
+
+    const rawRects = relRects.map(function (r) { return Object.assign({}, r, { x: r.x + anchor.x, y: r.y + anchor.y }); });
+    const rawOverlap = _overlapsAny(rawRects, obstacleRects);
+
+    const verticals = [];
+    const horizontals = [];
+    const corners = [];
+
+    for (const m of rawRects) {
+      const mL = m.x, mR = m.x + m.w, mT = m.y, mB = m.y + m.h;
+      for (const o of onlineObstacleRects) {
+        const oL = o.x, oR = o.x + o.w, oT = o.y, oB = o.y + o.h;
+
+        const overlapY = Math.min(mB, oB) - Math.max(mT, oT);
+        if (overlapY >= MIN_OVERLAP - 1e-6) {
+          const dxLeft = oL - mR; // 移动屏组右缘贴住对方左缘
+          if (Math.abs(dxLeft) <= snapDist + 1e-9) {
+            verticals.push({
+              dx: dxLeft,
+              guide: { axis: 'v', pos: oL, a: Math.min(mT, oT) - 12, b: Math.max(mB, oB) + 12 }
+            });
+          }
+          const dxRight = oR - mL; // 移动屏组左缘贴住对方右缘
+          if (Math.abs(dxRight) <= snapDist + 1e-9) {
+            verticals.push({
+              dx: dxRight,
+              guide: { axis: 'v', pos: oR, a: Math.min(mT, oT) - 12, b: Math.max(mB, oB) + 12 }
+            });
+          }
+        }
+
+        const overlapX = Math.min(mR, oR) - Math.max(mL, oL);
+        if (overlapX >= MIN_OVERLAP - 1e-6) {
+          const dyUp = oT - mB; // 移动屏组下缘贴住对方上缘
+          if (Math.abs(dyUp) <= snapDist + 1e-9) {
+            horizontals.push({
+              dy: dyUp,
+              guide: { axis: 'h', pos: oT, a: Math.min(mL, oL) - 12, b: Math.max(mR, oR) + 12 }
+            });
+          }
+          const dyDown = oB - mT; // 移动屏组上缘贴住对方下缘
+          if (Math.abs(dyDown) <= snapDist + 1e-9) {
+            horizontals.push({
+              dy: dyDown,
+              guide: { axis: 'h', pos: oB, a: Math.min(mL, oL) - 12, b: Math.max(mR, oR) + 12 }
+            });
+          }
+        }
+
+        // 轻微角对齐吸附：四个角两两靠近时对齐
+        const cornerLimit = Math.min(snapDist * 0.75, CORNER_SNAP_LIMIT);
+        const mCorners = [[mL, mT], [mR, mT], [mL, mB], [mR, mB]];
+        const oCorners = [[oL, oT], [oR, oT], [oL, oB], [oR, oB]];
+        for (const mc of mCorners) {
+          for (const oc of oCorners) {
+            const cdx = oc[0] - mc[0];
+            const cdy = oc[1] - mc[1];
+            if (Math.abs(cdx) <= cornerLimit && Math.abs(cdy) <= cornerLimit &&
+                (Math.abs(cdx) > 1e-9 || Math.abs(cdy) > 1e-9)) {
+              corners.push({
+                dx: cdx,
+                dy: cdy,
+                guides: [
+                  { axis: 'v', pos: oc[0], a: Math.min(mT, oT) - 16, b: Math.max(mB, oB) + 16 },
+                  { axis: 'h', pos: oc[1], a: Math.min(mL, oL) - 16, b: Math.max(mR, oR) + 16 }
+                ],
+                score: Math.abs(cdx) + Math.abs(cdy) + 8
+              });
+            }
+          }
+        }
+      }
+    }
+
+    verticals.sort(function (a, b) { return Math.abs(a.dx) - Math.abs(b.dx); });
+    horizontals.sort(function (a, b) { return Math.abs(a.dy) - Math.abs(b.dy); });
+    corners.sort(function (a, b) { return a.score - b.score; });
+
+    const candidates = [];
+    const vTop = verticals.slice(0, 3);
+    const hTop = horizontals.slice(0, 3);
+    for (const v of vTop) {
+      candidates.push({
+        dx: v.dx, dy: 0, kind: 'edge', guides: [v.guide],
+        score: Math.abs(v.dx)
+      });
+    }
+    for (const h of hTop) {
+      candidates.push({
+        dx: 0, dy: h.dy, kind: 'edge', guides: [h.guide],
+        score: Math.abs(h.dy)
+      });
+    }
+    for (const v of vTop) {
+      for (const h of hTop) {
+        candidates.push({
+          dx: v.dx, dy: h.dy, kind: 'edge', guides: [v.guide, h.guide],
+          score: Math.abs(v.dx) + Math.abs(h.dy) - 4
+        });
+      }
+    }
+    for (const c of corners.slice(0, 8)) {
+      candidates.push({ dx: c.dx, dy: c.dy, kind: 'corner', guides: c.guides, score: c.score });
+    }
+    candidates.sort(function (a, b) { return a.score - b.score; });
+
+    let chosen = null;
+    for (const c of candidates) {
+      const fx = anchor.x + c.dx;
+      const fy = anchor.y + c.dy;
+      const testRects = relRects.map(function (r) { return Object.assign({}, r, { x: r.x + fx, y: r.y + fy }); });
+      if (_overlapsAny(testRects, obstacleRects)) continue;
+      if (c.kind === 'edge') {
+        const se = _sharedEdgesForMoving(movingDevice, fx, fy, allDevices);
+        if (!se.length) continue;
+      }
+      chosen = c;
+      break;
+    }
+
+    let fx = anchor.x;
+    let fy = anchor.y;
+    let snapped = false;
+    let snappedBy = null;
+    let guides = [];
+    if (chosen) {
+      fx = anchor.x + chosen.dx;
+      fy = anchor.y + chosen.dy;
+      snapped = true;
+      snappedBy = chosen.kind;
+      guides = chosen.guides || [];
+    }
+
+    let resolved = false;
+    let rejected = false;
+    const snappedRects = relRects.map(function (r) { return Object.assign({}, r, { x: r.x + fx, y: r.y + fy }); });
+    if (_overlapsAny(snappedRects, obstacleRects)) {
+      const res = _resolveOverlapPosition(movingDevice, fx, fy, allDevices);
+      if (res.stillOverlap) {
+        fx = movingDevice.x;
+        fy = movingDevice.y;
+        snapped = false;
+        snappedBy = null;
+        guides = [];
+        resolved = false;
+        rejected = true;
+      } else {
+        fx = res.x;
+        fy = res.y;
+        resolved = res.pushed;
+        guides = [];
+      }
+    }
+
+    const merged = allDevices.map(function (d) {
+      return d.id === movingDevice.id ? Object.assign({}, movingDevice, { x: fx, y: fy }) : d;
+    });
+    const mergedEdges = computeSharedEdges(merged);
+    const movingEdges = mergedEdges.filter(function (e) {
+      return e.deviceIdA === movingDevice.id || e.deviceIdB === movingDevice.id;
+    });
+    const detached = movingDevice.online !== false && movingEdges.length === 0;
+
+    return {
+      x: fx,
+      y: fy,
+      snapped: snapped,
+      snappedBy: snappedBy,
+      guides: guides,
+      overlapAttempted: rawOverlap,
+      resolved: resolved,
+      rejected: rejected,
+      detached: detached,
+      sharedEdgeCount: movingEdges.length,
+      totalSharedEdgeCount: mergedEdges.length,
+      sharedEdges: movingEdges
+    };
+  }
+
+  // 依据目标位置调用磁吸与防重叠，并写回设备坐标与排布记忆
+  function positionDevice(state, deviceId, targetX, targetY, snapDist) {
+    const dev = state.devices.find(function (d) { return d.id === deviceId; });
+    if (!dev) return { ok: false, reason: 'unknown-device' };
+    if (!dev.online) {
+      state.lastActionSummary = '「' + dev.name + '」当前离线，本机屏组原地置灰占位，不能拖动。';
+      return { ok: false, reason: 'offline' };
+    }
+    const res = snapAndResolveOverlap(dev, { x: targetX, y: targetY }, state.devices, snapDist === undefined ? 18 : snapDist);
+    dev.x = res.x;
+    dev.y = res.y;
+    _recordAnchor(dev);
+    _clearBuffer(state);
+    let summary;
+    if (res.rejected) {
+      summary = '「' + dev.name + '」与相邻设备冲突且无法推开，已拒绝这次重叠放置。';
+    } else if (res.detached) {
+      summary = '「' + dev.name + '」已拖开悬空：与所有设备都不相连，形成 0 条共享边（全局共 ' + res.totalSharedEdgeCount + ' 条共享边）。';
+    } else if (res.overlapAttempted && res.resolved) {
+      summary = '禁止重叠：「' + dev.name + '」被推开到最近的不重叠位置，与相邻设备形成 ' + res.sharedEdgeCount + ' 条共享边（全局共 ' + res.totalSharedEdgeCount + ' 条）。';
+    } else if (res.snapped) {
+      summary = '「' + dev.name + '」已磁吸贴边：本机屏组形成 ' + res.sharedEdgeCount + ' 条共享边（全局共 ' + res.totalSharedEdgeCount + ' 条共享边）。';
+    } else {
+      summary = '「' + dev.name + '」已移动：形成 ' + res.sharedEdgeCount + ' 条共享边（全局共 ' + res.totalSharedEdgeCount + ' 条共享边）。';
+    }
+    state.lastActionSummary = summary;
+    return Object.assign({ ok: true }, res);
+  }
+
+  /* ============================================================
+     指针 / 焦点 / 键盘 / 滚轮状态机
+     ============================================================ */
+  function _clearBuffer(state) {
+    state.edgeBufferProgress = 0;
+    state.edgeBufferEdgeKey = null;
+  }
+
+  function _findPointerRect(state) {
+    for (const d of state.devices) {
+      if (!d.online) continue;
+      for (const r of getDeviceRects(d)) {
+        if (r.screenId === state.pointerScreenId && r.deviceId === state.pointerDeviceId) return r;
+      }
+    }
+    return null;
+  }
+
+  function _clampBlocked(state, srcRect, cand) {
+    const edge = cand.edge;
+    if (edge.axis === 'v') {
+      const cx = cand.srcSide === 'right' ? edge.pos - 1 : edge.pos + 1;
+      const cy = clamp(cand.crossCoord, srcRect.y, srcRect.y + srcRect.h);
+      state.cursorX = cx;
+      state.cursorY = cy;
+    } else {
+      const cy = cand.srcSide === 'bottom' ? edge.pos - 1 : edge.pos + 1;
+      const cx = clamp(cand.crossCoord, srcRect.x, srcRect.x + srcRect.w);
+      state.cursorX = cx;
+      state.cursorY = cy;
+    }
+  }
+
+  function _findCrossCandidate(state, edges, srcRect, fromX, fromY, toX, toY) {
+    let best = null;
+    for (const edge of edges) {
+      let srcSide = null, dstSide = null, dstRef = null;
+      if (edge.screenA.screenId === srcRect.screenId) {
+        srcSide = edge.screenA.side;
+        dstSide = edge.screenB.side;
+        dstRef = edge.screenB;
+      } else if (edge.screenB.screenId === srcRect.screenId) {
+        srcSide = edge.screenB.side;
+        dstSide = edge.screenA.side;
+        dstRef = edge.screenA;
+      } else {
+        continue;
+      }
+      let crossCoord = null;
+      let past = 0;
+      let t = 0;
+      if (edge.axis === 'v') {
+        const pos = edge.pos;
+        if (srcSide === 'right') {
+          if (!(fromX <= pos + 1e-6 && toX > pos + 1e-6)) continue;
+          const frac = (pos - fromX) / (toX - fromX);
+          const yc = fromY + (toY - fromY) * frac;
+          if (yc < edge.y1 - 0.5 || yc > edge.y2 + 0.5) continue;
+          crossCoord = clamp(yc, edge.y1, edge.y2);
+          past = toX - pos;
+        } else if (srcSide === 'left') {
+          if (!(fromX >= pos - 1e-6 && toX < pos - 1e-6)) continue;
+          const frac = (pos - fromX) / (toX - fromX);
+          const yc = fromY + (toY - fromY) * frac;
+          if (yc < edge.y1 - 0.5 || yc > edge.y2 + 0.5) continue;
+          crossCoord = clamp(yc, edge.y1, edge.y2);
+          past = pos - toX;
+        } else {
+          continue;
+        }
+        t = clamp((crossCoord - edge.y1) / Math.max(1e-9, edge.y2 - edge.y1), 0, 1);
+      } else {
+        const pos = edge.pos;
+        if (srcSide === 'bottom') {
+          if (!(fromY <= pos + 1e-6 && toY > pos + 1e-6)) continue;
+          const frac = (pos - fromY) / (toY - fromY);
+          const xc = fromX + (toX - fromX) * frac;
+          if (xc < edge.x1 - 0.5 || xc > edge.x2 + 0.5) continue;
+          crossCoord = clamp(xc, edge.x1, edge.x2);
+          past = toY - pos;
+        } else if (srcSide === 'top') {
+          if (!(fromY >= pos - 1e-6 && toY < pos - 1e-6)) continue;
+          const frac = (pos - fromY) / (toY - fromY);
+          const xc = fromX + (toX - fromX) * frac;
+          if (xc < edge.x1 - 0.5 || xc > edge.x2 + 0.5) continue;
+          crossCoord = clamp(xc, edge.x1, edge.x2);
+          past = pos - toY;
+        } else {
+          continue;
+        }
+        t = clamp((crossCoord - edge.x1) / Math.max(1e-9, edge.x2 - edge.x1), 0, 1);
+      }
+      const cand = {
+        edge: edge, srcSide: srcSide, dstSide: dstSide, dstRef: dstRef,
+        crossCoord: crossCoord, past: past, t: t
+      };
+      if (!best || edge.length > best.edge.length) best = cand;
+    }
+    return best;
+  }
+
+  function _mapEntryToScreen(state, srcRect, cand) {
+    const dstRef = cand.dstRef;
+    const dstDevice = state.devices.find(function (d) { return d.id === dstRef.deviceId && d.online; });
+    if (!dstDevice) return null;
+    const dstRect = getDeviceRects(dstDevice).find(function (r) { return r.screenId === dstRef.screenId; });
+    if (!dstRect) return null;
+    const edge = cand.edge;
+    let nx, ny;
+    if (edge.axis === 'v') {
+      const ty = clamp(cand.t, 0, 1);
+      if (cand.srcSide === 'right') nx = dstRect.x + INWARD_OFFSET;
+      else nx = dstRect.x + dstRect.w - INWARD_OFFSET;
+      ny = clamp(dstRect.y + ty * dstRect.h, dstRect.y + INWARD_OFFSET, dstRect.y + dstRect.h - INWARD_OFFSET);
+    } else {
+      const tx = clamp(cand.t, 0, 1);
+      if (cand.srcSide === 'bottom') ny = dstRect.y + INWARD_OFFSET;
+      else ny = dstRect.y + dstRect.h - INWARD_OFFSET;
+      nx = clamp(dstRect.x + tx * dstRect.w, dstRect.x + INWARD_OFFSET, dstRect.x + dstRect.w - INWARD_OFFSET);
+    }
+    return { dstRect: dstRect, x: nx, y: ny };
+  }
+
+  // 处理一次指针移动：可能跨过共享边、被锁定拦住、被边缘缓冲挡住，或在同一本机屏组内部换屏
+  function crossSharedEdge(state, fromX, fromY, toX, toY) {
+    const srcRect = _findPointerRect(state);
+    if (!srcRect) {
+      return { crossed: false, blocked: 'no-pointer', edge: null, focusMoved: false };
+    }
+    const edges = computeSharedEdges(state.devices);
+    const cand = _findCrossCandidate(state, edges, srcRect, fromX, fromY, toX, toY);
+
+    if (cand) {
+      const edge = cand.edge;
+      if (state.focusLocked) {
+        _clampBlocked(state, srcRect, cand);
+        _clearBuffer(state);
+        state.lastActionSummary = '焦点锁定开启：鼠标撞到共享边被拦住，仍未离开「' + srcRect.deviceName + ' · ' + srcRect.label + '」。';
+        return {
+          crossed: false, blocked: 'focusLocked', edge: edge,
+          cursorX: state.cursorX, cursorY: state.cursorY, focusMoved: false
+        };
+      }
+      if (state.edgeBuffer) {
+        const key = edge.id;
+        if (state.edgeBufferEdgeKey !== key) {
+          state.edgeBufferEdgeKey = key;
+          state.edgeBufferProgress = 0;
+        }
+        const past = Math.max(0, cand.past);
+        const progress = (state.edgeBufferProgress || 0) + past;
+        if (progress < EDGE_BUFFER_THRESHOLD - 1e-6) {
+          state.edgeBufferProgress = progress;
+          state.edgeBufferEdgeKey = key;
+          _clampBlocked(state, srcRect, cand);
+          state.lastActionSummary = '边缘缓冲：轻碰共享边，已推入 ' + Math.round(progress) + ' / ' + EDGE_BUFFER_THRESHOLD + ' px，尚未跨屏（鼠标仍在「' + srcRect.deviceName + ' · ' + srcRect.label + '」）。';
+          return {
+            crossed: false, blocked: 'edgeBuffer', edge: edge,
+            progress: progress, threshold: EDGE_BUFFER_THRESHOLD,
+            cursorX: state.cursorX, cursorY: state.cursorY, focusMoved: false
+          };
+        }
+      }
+
+      const mapped = _mapEntryToScreen(state, srcRect, cand);
+      if (!mapped) {
+        return { crossed: false, blocked: 'missing-target', edge: edge, focusMoved: false };
+      }
+      const dst = mapped.dstRect;
+      const wasBuffered = state.edgeBuffer;
+      _clearBuffer(state);
+      state.pointerDeviceId = dst.deviceId;
+      state.pointerScreenId = dst.screenId;
+      state.cursorX = mapped.x;
+      state.cursorY = mapped.y;
+      let focusMoved = false;
+      const prefix = wasBuffered ? '边缘缓冲放行（推入达到 ' + EDGE_BUFFER_THRESHOLD + ' px）：' : '';
+      if (state.focusMode === 'follow') {
+        const changed = state.focusDeviceId !== dst.deviceId || state.focusScreenId !== dst.screenId;
+        state.focusDeviceId = dst.deviceId;
+        state.focusScreenId = dst.screenId;
+        focusMoved = changed;
+        state.lastActionSummary = prefix + '鼠标跨过共享边，从「' + srcRect.deviceName + ' · ' + srcRect.label + '」进入「' + dst.deviceName + ' · ' + dst.label + '」；「跟随鼠标所在屏」已把焦点屏幕切到这里。';
+      } else {
+        const fInfo = getScreenInfo(state.devices, state.focusScreenId);
+        state.lastActionSummary = prefix + '鼠标跨过共享边，从「' + srcRect.deviceName + ' · ' + srcRect.label + '」进入「' + dst.deviceName + ' · ' + dst.label + '」；焦点屏幕仍留在「' + (fInfo ? fInfo.fullName : '未知屏幕') + '」，鼠标与焦点分离。';
+      }
+      return {
+        crossed: true, blocked: null, edge: edge, t: cand.t,
+        fromScreen: srcRect.screenId, toScreen: dst.screenId,
+        toDeviceId: dst.deviceId,
+        cursorX: mapped.x, cursorY: mapped.y, focusMoved: focusMoved
+      };
+    }
+
+    // 未跨过共享边：先允许在同一本机屏组内的其他屏幕之间移动，否则限制在当前屏幕内
+    _clearBuffer(state);
+    const sameDev = state.devices.find(function (d) { return d.id === srcRect.deviceId && d.online; });
+    let landed = null;
+    if (sameDev) {
+      for (const r of getDeviceRects(sameDev)) {
+        if (toX >= r.x - 1e-6 && toX <= r.x + r.w + 1e-6 &&
+            toY >= r.y - 1e-6 && toY <= r.y + r.h + 1e-6) {
+          landed = r;
+          break;
+        }
+      }
+    }
+    if (landed) {
+      const screenChanged = state.pointerScreenId !== landed.screenId;
+      state.pointerScreenId = landed.screenId;
+      state.pointerDeviceId = landed.deviceId;
+      state.cursorX = clamp(toX, landed.x, landed.x + landed.w);
+      state.cursorY = clamp(toY, landed.y, landed.y + landed.h);
+      let focusMoved = false;
+      if (screenChanged && state.focusMode === 'follow') {
+        const changed = state.focusDeviceId !== landed.deviceId || state.focusScreenId !== landed.screenId;
+        state.focusDeviceId = landed.deviceId;
+        state.focusScreenId = landed.screenId;
+        focusMoved = changed;
+        state.lastActionSummary = '鼠标在同一本机屏组内移到「' + landed.deviceName + ' · ' + landed.label + '」；「跟随鼠标所在屏」已把焦点屏幕切到这里。';
+      } else if (screenChanged) {
+        const fInfo = getScreenInfo(state.devices, state.focusScreenId);
+        state.lastActionSummary = '鼠标在同一本机屏组内移到「' + landed.deviceName + ' · ' + landed.label + '」；焦点屏幕仍留在「' + (fInfo ? fInfo.fullName : '未知屏幕') + '」。';
+      }
+      return {
+        crossed: false, blocked: null, edge: null, movedWithinDevice: true,
+        screenChanged: screenChanged, focusMoved: focusMoved,
+        cursorX: state.cursorX, cursorY: state.cursorY
+      };
+    }
+
+    const cx = clamp(toX, srcRect.x + 0.5, srcRect.x + srcRect.w - 0.5);
+    const cy = clamp(toY, srcRect.y + 0.5, srcRect.y + srcRect.h - 0.5);
+    state.cursorX = cx;
+    state.cursorY = cy;
+    return {
+      crossed: false, blocked: null, edge: null, clampedToScreen: true,
+      cursorX: cx, cursorY: cy, focusMoved: false
+    };
+  }
+
+  function placePointerOnScreen(state, x, y) {
+    const rect = getScreenAt(state.devices, x, y);
+    if (!rect) return { moved: false };
+    state.pointerDeviceId = rect.deviceId;
+    state.pointerScreenId = rect.screenId;
+    state.cursorX = x;
+    state.cursorY = y;
+    if (state.focusMode === 'follow') {
+      state.focusDeviceId = rect.deviceId;
+      state.focusScreenId = rect.screenId;
+    }
+    _clearBuffer(state);
+    return { moved: true, rect: rect };
+  }
+
+  function clickPointer(state) {
+    const info = getScreenInfo(state.devices, state.pointerScreenId);
+    if (!info || !info.device.online || !info.rect) {
+      return { focusChanged: false, reason: 'pointer-screen-unavailable' };
+    }
+    const beforeDevice = state.focusDeviceId;
+    const beforeScreen = state.focusScreenId;
+    if (state.focusMode === 'click') {
+      if (state.focusDeviceId !== state.pointerDeviceId || state.focusScreenId !== state.pointerScreenId) {
+        state.focusDeviceId = state.pointerDeviceId;
+        state.focusScreenId = state.pointerScreenId;
+        state.lastActionSummary = '点击「' + info.fullName + '」：焦点屏幕已切换到「' + info.fullName + '」，鼠标与焦点不再分离。';
+        return { focusChanged: true, focusDeviceId: state.focusDeviceId, focusScreenId: state.focusScreenId };
+      }
+      state.lastActionSummary = '点击「' + info.fullName + '」：焦点屏幕已经在这里，没有变化。';
+      return { focusChanged: false };
+    }
+    state.lastActionSummary = '当前为「跟随鼠标所在屏」模式，点击不改变焦点（焦点屏幕已跟随「' + info.fullName + '」）。';
+    return { focusChanged: false, beforeDevice: beforeDevice, beforeScreen: beforeScreen };
+  }
+
+  function setFocusLocked(state, locked) {
+    state.focusLocked = !!locked;
+    _clearBuffer(state);
+    if (state.focusLocked) {
+      const fInfo = getScreenInfo(state.devices, state.focusScreenId);
+      state.lastActionSummary = '开启焦点锁定：鼠标撞到共享边会被拦住，键盘仍输入「' + (fInfo ? fInfo.fullName : '焦点屏幕') + '」。';
+    } else {
+      state.lastActionSummary = '关闭焦点锁定：鼠标可以重新跨过共享边。';
+    }
+    return state.focusLocked;
+  }
+
+  function setEdgeBuffer(state, enabled) {
+    state.edgeBuffer = !!enabled;
+    _clearBuffer(state);
+    state.lastActionSummary = state.edgeBuffer
+      ? '开启边缘缓冲：鼠标需要向共享边额外推入 ' + EDGE_BUFFER_THRESHOLD + ' px 才会跨屏。'
+      : '关闭边缘缓冲：鼠标不需要额外推入即可跨过共享边。';
+    return state.edgeBuffer;
+  }
+
+  function setFocusMode(state, mode) {
+    if (mode !== 'click' && mode !== 'follow') return false;
+    state.focusMode = mode;
+    _clearBuffer(state);
+    const pInfo = getScreenInfo(state.devices, state.pointerScreenId);
+    if (mode === 'follow') {
+      state.focusDeviceId = state.pointerDeviceId;
+      state.focusScreenId = state.pointerScreenId;
+      state.lastActionSummary = '切换为「跟随鼠标所在屏」：焦点屏幕立即跟随到「' + (pInfo ? pInfo.fullName : '鼠标所在屏') + '」。';
+    } else {
+      const fInfo = getScreenInfo(state.devices, state.focusScreenId);
+      state.lastActionSummary = '切换为「点击切换焦点屏幕」：焦点屏幕保持在「' + (fInfo ? fInfo.fullName : '当前焦点屏幕') + '」，之后点击才会切换。';
+    }
+    return true;
+  }
+
+  function setShortcutMoveCursor(state, enabled) {
+    state.shortcutMoveCursor = !!enabled;
+    state.lastActionSummary = state.shortcutMoveCursor
+      ? '快捷键直切时将同时把鼠标移到目标屏幕中心。'
+      : '快捷键直切时只切换焦点屏幕，鼠标留在原处（点击模式）。';
+    return state.shortcutMoveCursor;
+  }
+
+  function shortcutFocus(state, deviceIdOrIndex) {
+    let deviceId = deviceIdOrIndex;
+    if (typeof deviceIdOrIndex === 'number') deviceId = SHORTCUT_ORDER[deviceIdOrIndex];
+    const dev = state.devices.find(function (d) { return d.id === deviceId; });
+    if (!dev) return { ok: false, reason: 'unknown-device' };
+    if (!dev.online) {
+      state.lastActionSummary = '快捷键直切失败：「' + dev.name + '」当前离线，无法把焦点屏幕切到离线设备。';
+      return { ok: false, reason: 'offline' };
+    }
+    const rects = getDeviceRects(dev);
+    const targetRect = rects.find(function (r) { return r.screenId === dev.primaryScreenId; }) || rects[0];
+    if (!targetRect) return { ok: false, reason: 'no-screen' };
+    const index = SHORTCUT_ORDER.indexOf(dev.id);
+    const keyName = index >= 0 ? 'Alt+' + (index + 1) : '快捷键';
+    const moveCursor = state.focusMode === 'follow' ? true : !!state.shortcutMoveCursor;
+    const oldPointerInfo = getScreenInfo(state.devices, state.pointerScreenId);
+    state.focusDeviceId = dev.id;
+    state.focusScreenId = targetRect.screenId;
+    let movedCursor = false;
+    if (moveCursor) {
+      state.pointerDeviceId = dev.id;
+      state.pointerScreenId = targetRect.screenId;
+      state.cursorX = targetRect.x + targetRect.w / 2;
+      state.cursorY = targetRect.y + targetRect.h / 2;
+      movedCursor = true;
+    }
+    _clearBuffer(state);
+    if (movedCursor) {
+      const followNote = state.focusMode === 'follow' && !state.shortcutMoveCursor ? '（跟随鼠标所在屏模式）' : '';
+      state.lastActionSummary = keyName + ' 直切：焦点屏幕切到「' + dev.name + ' · ' + targetRect.label + '」，鼠标同步移动到该屏幕中心' + followNote + '。';
+    } else {
+      state.lastActionSummary = keyName + ' 直切：焦点屏幕切到「' + dev.name + ' · ' + targetRect.label + '」，鼠标留在「' + (oldPointerInfo ? oldPointerInfo.fullName : '原屏幕') + '」（快捷键直切时不同时移动鼠标）。';
+    }
+    return {
+      ok: true, movedCursor: movedCursor,
+      focusScreenId: state.focusScreenId,
+      pointerScreenId: state.pointerScreenId
+    };
+  }
+
+  function emergencyEscape(state) {
+    const cleared = state.heldKeys ? state.heldKeys.length : 0;
+    state.heldKeys = [];
+    _clearBuffer(state);
+    let target = state.devices.find(function (d) { return d.id === 'ubuntu-main' && d.online; });
+    if (!target) target = state.devices.find(function (d) { return d.online; });
+    if (target) {
+      const rects = getDeviceRects(target);
+      const rect = rects.find(function (r) { return r.screenId === target.primaryScreenId; }) || rects[0];
+      if (rect) {
+        state.pointerDeviceId = target.id;
+        state.pointerScreenId = rect.screenId;
+        state.focusDeviceId = target.id;
+        state.focusScreenId = rect.screenId;
+        state.cursorX = rect.x + rect.w / 2;
+        state.cursorY = rect.y + rect.h / 2;
+      }
+    }
+    const info = getScreenInfo(state.devices, state.focusScreenId);
+    state.lastActionSummary = '紧急逃生（Ctrl+Alt+Backspace）：已清空全部按下按键（' + cleared + ' 个），鼠标所在屏与焦点屏幕回到「' + (info ? info.fullName : 'Ubuntu 主力本') + '」。';
+    return { ok: true, clearedKeys: cleared, targetScreenId: state.focusScreenId };
+  }
+
+  function pressHeldKey(state, key) {
+    if (!key) return;
+    if (!state.heldKeys) state.heldKeys = [];
+    if (state.heldKeys.indexOf(key) === -1) state.heldKeys.push(key);
+  }
+
+  function releaseHeldKey(state, key) {
+    if (!state.heldKeys) return;
+    state.heldKeys = state.heldKeys.filter(function (k) { return k !== key; });
+  }
+
+  function releaseAllHeldKeys(state) {
+    const n = state.heldKeys ? state.heldKeys.length : 0;
+    state.heldKeys = [];
+    return n;
+  }
+
+  function _splitTextLines(text) {
+    return String(text || '').split('\n');
+  }
+
+  function typeText(state, text) {
+    if (!text) return { typed: false };
+    const fInfo = getScreenInfo(state.devices, state.focusScreenId);
+    if (!fInfo || !fInfo.device.online || !fInfo.rect) return { typed: false, reason: 'no-focus' };
+    const prev = state.screenTexts[state.focusScreenId] || '';
+    state.screenTexts[state.focusScreenId] = prev + text;
+    const pInfo = getScreenInfo(state.devices, state.pointerScreenId);
+    const rawPreview = String(text).replace(/\n/g, '↵');
+    const preview = rawPreview.length > 14 ? rawPreview.slice(0, 14) + '…' : rawPreview;
+    const same = state.pointerScreenId === state.focusScreenId;
+    state.lastActionSummary = '键盘输入「' + preview + '」只进入焦点屏幕「' + fInfo.fullName + '」；' +
+      (same ? '鼠标所在屏与焦点屏幕相同。' : '鼠标所在屏仍是「' + (pInfo ? pInfo.fullName : '另一屏幕') + '」，没有收到输入。');
+    return { typed: true, screenId: state.focusScreenId, pointerSame: same };
+  }
+
+  function backspaceFocus(state) {
+    const fInfo = getScreenInfo(state.devices, state.focusScreenId);
+    if (!fInfo || !fInfo.device.online || !fInfo.rect) return { deleted: false };
+    const prev = state.screenTexts[state.focusScreenId] || '';
+    if (!prev.length) {
+      state.lastActionSummary = '退格键：焦点屏幕「' + fInfo.fullName + '」没有可删除的文字。';
+      return { deleted: false };
+    }
+    state.screenTexts[state.focusScreenId] = prev.slice(0, -1);
+    state.lastActionSummary = '退格键删除了焦点屏幕「' + fInfo.fullName + '」末尾的 1 个字符。';
+    return { deleted: true };
+  }
+
+  function clearFocusText(state) {
+    const fInfo = getScreenInfo(state.devices, state.focusScreenId);
+    if (!fInfo || !fInfo.device.online || !fInfo.rect) return false;
+    state.screenTexts[state.focusScreenId] = '';
+    state.screenScrolls[state.focusScreenId] = 0;
+    state.lastActionSummary = '已清空焦点屏幕「' + fInfo.fullName + '」的文字。';
+    return true;
+  }
+
+  function scrollPointerScreen(state, deltaLines, maxScrollOverride) {
+    const info = getScreenInfo(state.devices, state.pointerScreenId);
+    if (!info || !info.device.online || !info.rect) return { scrolled: false, reason: 'no-pointer' };
+    const lines = _splitTextLines(state.screenTexts[state.pointerScreenId] || '');
+    let maxScroll;
+    if (typeof maxScrollOverride === 'number' && isFinite(maxScrollOverride)) {
+      maxScroll = Math.max(0, Math.floor(maxScrollOverride));
+    } else {
+      const approxVisible = Math.max(2, Math.floor((info.rect.h - 44) / 12));
+      maxScroll = Math.max(0, lines.length - approxVisible);
+    }
+    const cur = state.screenScrolls[state.pointerScreenId] || 0;
+    const next = clamp(cur + deltaLines, 0, maxScroll);
+    state.screenScrolls[state.pointerScreenId] = next;
+    const moved = next !== cur;
+    const fInfo = getScreenInfo(state.devices, state.focusScreenId);
+    const same = state.focusScreenId === state.pointerScreenId;
+    if (moved) {
+      state.lastActionSummary = '滚轮滚动「鼠标所在屏」：' + info.fullName + ' 的文本滚到第 ' + (next + 1) + ' 行（最多第 ' + (maxScroll + 1) + ' 行）；' +
+        (same ? '它同时也是焦点屏幕。' : '焦点屏幕仍是「' + (fInfo ? fInfo.fullName : '另一屏幕') + '」，没有被滚轮影响。');
+    } else {
+      state.lastActionSummary = '滚轮到达' + (deltaLines > 0 ? '底部' : '顶部') + '：「' + info.fullName + '」已经是第 ' + (next + 1) + ' 行，未再滚动。';
+    }
+    return { scrolled: moved, screenId: state.pointerScreenId, scroll: next, maxScroll: maxScroll, deltaLines: deltaLines };
+  }
+
+  /* ============================================================
+     拔插屏幕与设备离线
+     ============================================================ */
+  function _collectOnlineRects(devices) {
+    const arr = [];
+    for (const d of devices) {
+      if (!d.online) continue;
+      for (const r of getDeviceRects(d)) arr.push(r);
+    }
+    return arr;
+  }
+
+  function ensureValidPointerFocus(state) {
+    const rects = _collectOnlineRects(state.devices);
+    if (!rects.length) return { pointerChanged: false, focusChanged: false };
+    let pRect = rects.find(function (r) {
+      return r.screenId === state.pointerScreenId && r.deviceId === state.pointerDeviceId;
+    }) || null;
+    if (!pRect) {
+      const ptrDev = state.devices.find(function (d) { return d.id === state.pointerDeviceId && d.online; });
+      if (ptrDev) {
+        const rs = getDeviceRects(ptrDev);
+        pRect = rs.find(function (r) { return r.screenId === ptrDev.primaryScreenId; }) || rs[0] || null;
+      }
+    }
+    if (!pRect) {
+      const first = state.devices.find(function (d) { return d.online; });
+      if (first) {
+        const rs = getDeviceRects(first);
+        pRect = rs.find(function (r) { return r.screenId === first.primaryScreenId; }) || rs[0] || null;
+      }
+    }
+    const oldP = {
+      deviceId: state.pointerDeviceId, screenId: state.pointerScreenId,
+      x: state.cursorX, y: state.cursorY
+    };
+    if (pRect) {
+      const inside = state.pointerDeviceId === pRect.deviceId &&
+        state.pointerScreenId === pRect.screenId &&
+        state.cursorX >= pRect.x && state.cursorX <= pRect.x + pRect.w &&
+        state.cursorY >= pRect.y && state.cursorY <= pRect.y + pRect.h;
+      state.pointerDeviceId = pRect.deviceId;
+      state.pointerScreenId = pRect.screenId;
+      if (!inside) {
+        state.cursorX = pRect.x + pRect.w / 2;
+        state.cursorY = pRect.y + pRect.h / 2;
+      }
+    }
+    let fRect = rects.find(function (r) {
+      return r.screenId === state.focusScreenId && r.deviceId === state.focusDeviceId;
+    }) || null;
+    if (!fRect) {
+      const fDev = state.devices.find(function (d) { return d.id === state.focusDeviceId && d.online; });
+      if (fDev) {
+        const rs = getDeviceRects(fDev);
+        fRect = rs.find(function (r) { return r.screenId === fDev.primaryScreenId; }) || rs[0] || null;
+      }
+    }
+    if (!fRect) fRect = pRect || rects[0];
+    const oldF = { deviceId: state.focusDeviceId, screenId: state.focusScreenId };
+    if (fRect) {
+      state.focusDeviceId = fRect.deviceId;
+      state.focusScreenId = fRect.screenId;
+    }
+    if (state.focusMode === 'follow' && pRect) {
+      state.focusDeviceId = pRect.deviceId;
+      state.focusScreenId = pRect.screenId;
+    }
+    return {
+      pointerChanged: oldP.deviceId !== state.pointerDeviceId || oldP.screenId !== state.pointerScreenId ||
+        oldP.x !== state.cursorX || oldP.y !== state.cursorY,
+      focusChanged: oldF.deviceId !== state.focusDeviceId || oldF.screenId !== state.focusScreenId
+    };
+  }
+
+  function _deviceName(state, id) {
+    const d = state.devices.find(function (x) { return x.id === id; });
+    return d ? d.name : id;
+  }
+
+  function _pushOverlappingNeighbors(state, dev) {
+    const pushed = [];
+    const devRects = getDeviceRects(dev);
+    for (const nb of state.devices) {
+      if (nb.id === dev.id || !nb.online) continue;
+      const nbRects = getDeviceRects(nb);
+      if (!_overlapsAny(nbRects, devRects)) continue;
+      const res = _resolveOverlapPosition(nb, nb.x, nb.y, state.devices);
+      if (!res.stillOverlap && (res.pushed || Math.abs(res.x - nb.x) > 1e-9 || Math.abs(res.y - nb.y) > 1e-9)) {
+        nb.x = res.x;
+        nb.y = res.y;
+        _recordAnchor(nb);
+        pushed.push(nb.id);
+      }
+    }
+    return pushed;
+  }
+
+  function _pullAdjacentNeighborsForRemoved(state, dev, oldEdges, removedScreenId) {
+    const pulled = [];
+    const currentEdges = computeSharedEdges(state.devices);
+    const candidateIds = [];
+    for (const e of oldEdges) {
+      let otherId = null;
+      if (e.screenA.screenId === removedScreenId && e.deviceIdB !== dev.id) otherId = e.deviceIdB;
+      else if (e.screenB.screenId === removedScreenId && e.deviceIdA !== dev.id) otherId = e.deviceIdA;
+      if (otherId && candidateIds.indexOf(otherId) === -1) candidateIds.push(otherId);
+    }
+    const devRects = getDeviceRects(dev);
+    if (!devRects.length) return pulled;
+    const devBBox = _rectsBounds(devRects);
+    for (const otherId of candidateIds) {
+      const nb = state.devices.find(function (d) { return d.id === otherId && d.online; });
+      if (!nb) continue;
+      const stillShared = currentEdges.some(function (e) {
+        return (e.deviceIdA === dev.id && e.deviceIdB === nb.id) ||
+               (e.deviceIdB === dev.id && e.deviceIdA === nb.id);
+      });
+      if (stillShared) continue;
+      const nbRects = getDeviceRects(nb);
+      if (!nbRects.length) continue;
+      const nbBBox = _rectsBounds(nbRects);
+      const devRight = devBBox.x + devBBox.w;
+      const devBottom = devBBox.y + devBBox.h;
+      const nbRight = nbBBox.x + nbBBox.w;
+      const nbBottom = nbBBox.y + nbBBox.h;
+      let sx = 0, sy = 0;
+      if (nbBBox.x >= devRight - 1e-6) sx = devRight - nbBBox.x;
+      else if (nbRight <= devBBox.x + 1e-6) sx = devBBox.x - nbRight;
+      else if (nbBBox.y >= devBottom - 1e-6) sy = devBottom - nbBBox.y;
+      else if (nbBottom <= devBBox.y + 1e-6) sy = devBBox.y - nbBottom;
+      if (sx === 0 && sy === 0) continue;
+
+      const movedNb = Object.assign({}, nb, { x: nb.x + sx, y: nb.y + sy });
+      const movedRects = getDeviceRects(movedNb);
+      let collides = false;
+      for (const d of state.devices) {
+        if (d.id === nb.id) continue;
+        for (const r of getDeviceRects(d)) {
+          if (_overlapsAny(movedRects, [r])) { collides = true; break; }
+        }
+        if (collides) break;
+      }
+      if (collides) continue;
+      const testDevices = state.devices.map(function (d) { return d.id === nb.id ? movedNb : d; });
+      const newEdges = computeSharedEdges(testDevices);
+      const formsEdge = newEdges.some(function (e) {
+        return (e.deviceIdA === dev.id && e.deviceIdB === nb.id) ||
+               (e.deviceIdB === dev.id && e.deviceIdA === nb.id);
+      });
+      if (!formsEdge) continue;
+      nb.x = movedNb.x;
+      nb.y = movedNb.y;
+      _recordAnchor(nb);
+      pulled.push(nb.id);
+    }
+    return pulled;
+  }
+
+  function toggleExternalScreen(state, deviceId) {
+    const dev = state.devices.find(function (d) { return d.id === deviceId; });
+    if (!dev) return { ok: false, reason: 'unknown-device' };
+    const ext = dev.screens.find(function (s) { return s.kind === 'external'; });
+    if (!ext) return { ok: false, reason: 'no-external-screen' };
+    if (!dev.layoutAnchors) dev.layoutAnchors = {};
+    const oldKey = getComboKey(dev);
+    dev.layoutAnchors[oldKey] = { x: dev.x, y: dev.y };
+    const wasPlugged = dev.externalPlugged !== false;
+    const oldEdges = computeSharedEdges(state.devices);
+
+    dev.externalPlugged = !wasPlugged;
+    const newKey = getComboKey(dev);
+    const removed = wasPlugged && dev.externalPlugged === false;
+    const added = !wasPlugged && dev.externalPlugged !== false;
+    const saved = dev.layoutAnchors[newKey];
+    let restored = false;
+    const pushedNeighbors = [];
+    const pulledNeighbors = [];
+
+    if (saved && isFinite(saved.x) && isFinite(saved.y)) {
+      dev.x = saved.x;
+      dev.y = saved.y;
+      restored = true;
+      const pushed = _pushOverlappingNeighbors(state, dev);
+      for (const id of pushed) pushedNeighbors.push(id);
+    } else if (removed) {
+      const pulled = _pullAdjacentNeighborsForRemoved(state, dev, oldEdges, ext.id);
+      for (const id of pulled) pulledNeighbors.push(id);
+    } else if (added) {
+      const pushed = _pushOverlappingNeighbors(state, dev);
+      for (const id of pushed) pushedNeighbors.push(id);
+    }
+
+    dev.layoutAnchors[newKey] = { x: dev.x, y: dev.y };
+    _clearBuffer(state);
+    const pf = ensureValidPointerFocus(state);
+    const activeEdges = computeSharedEdges(state.devices);
+    const devEdges = activeEdges.filter(function (e) {
+      return e.deviceIdA === dev.id || e.deviceIdB === dev.id;
+    });
+
+    const parts = [];
+    if (removed) {
+      parts.push('已拔掉「' + dev.name + '」顶部竖屏：当前屏幕组合只剩底部横屏，已记住该组合的全局排布位置');
+      if (pulledNeighbors.length) {
+        parts.push('自动拉近 ' + pulledNeighbors.map(function (id) { return '「' + _deviceName(state, id) + '」'; }).join('、') + ' 保持共享边');
+      }
+      if (pushedNeighbors.length) {
+        parts.push('推开重叠的 ' + pushedNeighbors.map(function (id) { return '「' + _deviceName(state, id) + '」'; }).join('、'));
+      }
+      if (!pulledNeighbors.length && !pushedNeighbors.length) {
+        parts.push('邻屏位置与共享边保持完整');
+      }
+    } else {
+      parts.push('已插回「' + dev.name + '」顶部竖屏：' +
+        (restored ? '按屏幕组合记忆自动还原到之前位置' : '按首次遇到的屏幕组合自动修正排布'));
+      if (pushedNeighbors.length) {
+        parts.push('并推开重叠的 ' + pushedNeighbors.map(function (id) { return '「' + _deviceName(state, id) + '」'; }).join('、'));
+      }
+    }
+    if (pf.pointerChanged || pf.focusChanged) {
+      parts.push('鼠标所在屏或焦点屏幕已自动落到仍可见的屏幕');
+    }
+    state.lastActionSummary = parts.join('；') + '；当前共有 ' + activeEdges.length + ' 条生效共享边（其中该设备 ' + devEdges.length + ' 条）。';
+    return {
+      ok: true,
+      present: dev.externalPlugged !== false,
+      removed: removed,
+      added: added,
+      restored: restored,
+      pushedNeighbors: pushedNeighbors,
+      pulledNeighbors: pulledNeighbors,
+      comboKey: newKey,
+      edgeCount: activeEdges.length,
+      deviceSharedEdges: devEdges.length,
+      pointerFocusChanged: pf
+    };
+  }
+
+  function toggleDeviceOnline(state, deviceId) {
+    const dev = state.devices.find(function (d) { return d.id === deviceId; });
+    if (!dev) return { ok: false, reason: 'unknown-device' };
+    dev.online = !dev.online;
+    _clearBuffer(state);
+    let pf = { pointerChanged: false, focusChanged: false };
+    if (!dev.online) {
+      pf = ensureValidPointerFocus(state);
+      const edgeCount = computeSharedEdges(state.devices).length;
+      const pInfo = getScreenInfo(state.devices, state.pointerScreenId);
+      let extra = '';
+      if (pf.pointerChanged || pf.focusChanged) {
+        extra = '；鼠标所在屏与焦点屏幕自动落到在线设备「' + (pInfo ? pInfo.fullName : '在线设备') + '」';
+      }
+      state.lastActionSummary = '「' + dev.name + '」已离线：本机屏组原地置灰占位，其共享边全部失效，相邻设备不会自动靠拢合并' + extra + '；当前生效共享边 ' + edgeCount + ' 条。';
+      return { ok: true, online: false, edgeCount: edgeCount, pointerFocusChanged: pf };
+    }
+    ensureValidPointerFocus(state);
+    const edgeCount = computeSharedEdges(state.devices).length;
+    state.lastActionSummary = '「' + dev.name + '」已重新上线：本机屏组在原位恢复，共享边重新生效；当前生效共享边 ' + edgeCount + ' 条。';
+    return { ok: true, online: true, edgeCount: edgeCount, pointerFocusChanged: pf };
+  }
+
+  /* ============================================================
+     初始状态
+     ============================================================ */
+  function createInitialState() {
+    const devices = createInitialDevices();
+    const screenTexts = {};
+    for (const key of Object.keys(INITIAL_SCREEN_TEXTS)) screenTexts[key] = INITIAL_SCREEN_TEXTS[key];
+    const screenScrolls = {};
+    for (const d of devices) {
+      for (const s of d.screens) screenScrolls[s.id] = 0;
+    }
+    for (const d of devices) {
+      d.layoutAnchors = {};
+      d.layoutAnchors[getComboKey(d)] = { x: d.x, y: d.y };
+    }
+    return {
+      devices: devices,
+      pointerDeviceId: 'ubuntu-main',
+      pointerScreenId: 'ubuntu-main-bottom',
+      cursorX: 128,
+      cursorY: 192,
+      focusDeviceId: 'ubuntu-main',
+      focusScreenId: 'ubuntu-main-bottom',
+      focusMode: 'click',
+      focusLocked: false,
+      edgeBuffer: false,
+      shortcutMoveCursor: true,
+      screenTexts: screenTexts,
+      screenScrolls: screenScrolls,
+      heldKeys: [],
+      edgeBufferEdgeKey: null,
+      edgeBufferProgress: 0,
+      lastActionSummary: '初始状态：鼠标所在屏与焦点屏幕都在「Ubuntu 主力本 · 底部横屏」，共有 2 条生效共享边。'
+    };
+  }
+
+  /* ============================================================
+     对外导出
+     ============================================================ */
+  global.EdgeKvmLogic = {
+    TOUCH_EPS: TOUCH_EPS,
+    MIN_OVERLAP: MIN_OVERLAP,
+    EDGE_BUFFER_THRESHOLD: EDGE_BUFFER_THRESHOLD,
+    INWARD_OFFSET: INWARD_OFFSET,
+    SIDE_LABELS: SIDE_LABELS,
+    SHORTCUT_ORDER: SHORTCUT_ORDER,
+    DEVICE_SPECS: DEVICE_SPECS,
+
+    createInitialState: createInitialState,
+    getDeviceRects: getDeviceRects,
+    getDeviceBounds: getDeviceBounds,
+    getVisibleScreenDefs: getVisibleScreenDefs,
+    getComboKey: getComboKey,
+    getScreenAt: getScreenAt,
+    getScreenInfo: getScreenInfo,
+    computeSharedEdges: computeSharedEdges,
+    snapAndResolveOverlap: snapAndResolveOverlap,
+    positionDevice: positionDevice,
+    crossSharedEdge: crossSharedEdge,
+    placePointerOnScreen: placePointerOnScreen,
+    clickPointer: clickPointer,
+    setFocusLocked: setFocusLocked,
+    setEdgeBuffer: setEdgeBuffer,
+    setFocusMode: setFocusMode,
+    setShortcutMoveCursor: setShortcutMoveCursor,
+    shortcutFocus: shortcutFocus,
+    emergencyEscape: emergencyEscape,
+    pressHeldKey: pressHeldKey,
+    releaseHeldKey: releaseHeldKey,
+    releaseAllHeldKeys: releaseAllHeldKeys,
+    typeText: typeText,
+    backspaceFocus: backspaceFocus,
+    clearFocusText: clearFocusText,
+    scrollPointerScreen: scrollPointerScreen,
+    toggleExternalScreen: toggleExternalScreen,
+    toggleDeviceOnline: toggleDeviceOnline,
+    ensureValidPointerFocus: ensureValidPointerFocus
+  };
+})(typeof window !== 'undefined' ? window : globalThis);
+
+</script>
+
+<!-- 页面薄壳：只负责把状态画出来、把事件转成对逻辑模块的调用 -->
+<script id="edgekvm-ui">
+(function () {
+  'use strict';
+
+  const L = window.EdgeKvmLogic;
+  const $ = function (id) { return document.getElementById(id); };
+
+  // 世界视野：覆盖所有 本机屏组 可拖动到的范围（逻辑单位）
+  const WORLD_VIEW = { x: -180, y: -28, w: 720, h: 314 };
+  const TEXT_FONT = '500 10px "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif';
+  const TEXT_LINE_H = 13;
+  const BADGE_FONT = '700 9.5px "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif';
+  const BADGE_FONT_NARROW = '700 8.2px "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif';
+  const PILL_FONT = '600 8.5px "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif';
+
+  function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  function nowMs() { return performance.now(); }
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c];
+    });
+  }
+
+  const canvas = $('stage');
+  const ctx = canvas.getContext('2d');
+  const stageWrap = $('stageWrap');
+
+  let state = L.createInitialState();
+  const ui = {
+    stageMode: 'arrange',
+    camera: { scale: 1, ox: 0, oy: 0, cssW: 0, cssH: 0 },
+    dpr: 1,
+    stageCssW: 0,
+    stageCssH: 0,
+    drag: null,
+    guides: [],
+    overlapFlash: null,
+    blockFlash: null,
+    edgeFlash: null,
+    seamsHighlightUntil: 0,
+    ripples: [],
+    insideStage: false,
+    walk: { scenarioId: 's1', currentStep: 0, lastDone: -1 }
+  };
+
+  /* ============================================================
+     画布坐标、尺寸与文本排版辅助
+     ============================================================ */
+  function updateCamera() {
+    const cssW = ui.stageCssW || 1;
+    const cssH = ui.stageCssH || 1;
+    const scale = Math.min(cssW / WORLD_VIEW.w, cssH / WORLD_VIEW.h) * 0.96;
+    const ox = (cssW - WORLD_VIEW.w * scale) / 2;
+    const oy = (cssH - WORLD_VIEW.h * scale) / 2;
+    ui.camera = { scale: scale, ox: ox, oy: oy, cssW: cssW, cssH: cssH };
+  }
+
+  function resizeCanvas() {
+    const rect = stageWrap.getBoundingClientRect();
+    const cssW = Math.max(1, Math.floor(rect.width));
+    const cssH = Math.max(1, Math.floor(rect.height));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const needW = Math.max(1, Math.round(cssW * dpr));
+    const needH = Math.max(1, Math.round(cssH * dpr));
+    if (canvas.width !== needW || canvas.height !== needH) {
+      canvas.width = needW;
+      canvas.height = needH;
+    }
+    ui.stageCssW = cssW;
+    ui.stageCssH = cssH;
+    ui.dpr = dpr;
+    updateCamera();
+    if (state && ui.stageCssW && ui.stageCssH) drawStage(nowMs());
+  }
+
+  function worldToScreen(wx, wy) {
+    const cam = ui.camera;
+    return {
+      x: cam.ox + (wx - WORLD_VIEW.x) * cam.scale,
+      y: cam.oy + (wy - WORLD_VIEW.y) * cam.scale
+    };
+  }
+
+  function screenToWorld(sx, sy) {
+    const cam = ui.camera;
+    return {
+      x: (sx - cam.ox) / cam.scale + WORLD_VIEW.x,
+      y: (sy - cam.oy) / cam.scale + WORLD_VIEW.y
+    };
+  }
+
+  function eventWorldPos(e) {
+    const rect = canvas.getBoundingClientRect();
+    const sx = (e.clientX - rect.left) * (ui.stageCssW / Math.max(1, rect.width));
+    const sy = (e.clientY - rect.top) * (ui.stageCssH / Math.max(1, rect.height));
+    return screenToWorld(sx, sy);
+  }
+
+  function hexToRgba(hex, alpha) {
+    const h = String(hex).replace('#', '');
+    const r = parseInt(h.slice(0, 2), 16);
+    const g = parseInt(h.slice(2, 4), 16);
+    const b = parseInt(h.slice(4, 6), 16);
+    return 'rgba(' + r + ',' + g + ',' + b + ',' + alpha + ')';
+  }
+
+  function roundRectPath(c, x, y, w, h, r) {
+    const rr = Math.min(r, Math.abs(w) / 2, Math.abs(h) / 2);
+    c.beginPath();
+    c.moveTo(x + rr, y);
+    c.lineTo(x + w - rr, y);
+    c.quadraticCurveTo(x + w, y, x + w, y + rr);
+    c.lineTo(x + w, y + h - rr);
+    c.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
+    c.lineTo(x + rr, y + h);
+    c.quadraticCurveTo(x, y + h, x, y + h - rr);
+    c.lineTo(x, y + rr);
+    c.quadraticCurveTo(x, y, x + rr, y);
+    c.closePath();
+  }
+
+  function wrapTextLines(text, maxWidth) {
+    const rawLines = String(text || '').split('\n');
+    const out = [];
+    ctx.save();
+    ctx.font = TEXT_FONT;
+    for (const raw of rawLines) {
+      if (!raw) { out.push(''); continue; }
+      let cur = '';
+      for (const ch of Array.from(raw)) {
+        const test = cur + ch;
+        if (cur && ctx.measureText(test).width > maxWidth) {
+          out.push(cur);
+          cur = ch;
+        } else {
+          cur = test;
+        }
+      }
+      out.push(cur);
+    }
+    ctx.restore();
+    return out;
+  }
+
+  function getScreenTextMetrics(screenId) {
+    const info = L.getScreenInfo(state.devices, screenId);
+    if (!info || !info.rect) return { wrapped: [], visible: 1, maxScroll: 0 };
+    const wPx = info.rect.w * ui.camera.scale;
+    const hPx = info.rect.h * ui.camera.scale;
+    const maxWidth = Math.max(24, wPx - 24);
+    const wrapped = wrapTextLines(state.screenTexts[screenId] || '', maxWidth);
+    const visible = Math.max(1, Math.floor((hPx - 64) / TEXT_LINE_H));
+    const maxScroll = Math.max(0, wrapped.length - visible);
+    return { wrapped: wrapped, visible: visible, maxScroll: maxScroll };
+  }
+
+  function autoScrollFocus() {
+    const m = getScreenTextMetrics(state.focusScreenId);
+    state.screenScrolls[state.focusScreenId] = m.maxScroll;
+  }
+
+  function drawPill(c, cx, cy, text, opts) {
+    opts = opts || {};
+    const font = opts.font || PILL_FONT;
+    const h = opts.height || 16;
+    const padX = opts.padX !== undefined ? opts.padX : 6;
+    c.save();
+    c.font = font;
+    const tw = c.measureText(text).width;
+    const w = tw + padX * 2;
+    let x = cx - w / 2;
+    let y = cy - h / 2;
+    if (opts.align === 'left') x = cx;
+    if (opts.align === 'right') x = cx - w;
+    if (opts.clamp) {
+      x = clamp(x, 4, Math.max(4, ui.stageCssW - w - 4));
+      y = clamp(y, 4, Math.max(4, ui.stageCssH - h - 4));
+    }
+    roundRectPath(c, x, y, w, h, opts.radius !== undefined ? opts.radius : 5);
+    c.fillStyle = opts.bg || 'rgba(8,12,18,0.9)';
+    c.fill();
+    if (opts.border) {
+      c.strokeStyle = opts.border;
+      c.lineWidth = opts.lineWidth || 1;
+      c.stroke();
+    }
+    c.fillStyle = opts.color || '#e2e8f0';
+    c.font = font;
+    c.textAlign = 'left';
+    c.textBaseline = 'middle';
+    c.fillText(text, x + padX, y + h / 2 + 0.5);
+    c.restore();
+    return { x: x, y: y, w: w, h: h };
+  }
+
+  function rectsToScreenBBox(rects) {
+    const cam = ui.camera;
+    let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
+    for (const r of rects) {
+      const p = worldToScreen(r.x, r.y);
+      const w = r.w * cam.scale;
+      const h = r.h * cam.scale;
+      x1 = Math.min(x1, p.x);
+      y1 = Math.min(y1, p.y);
+      x2 = Math.max(x2, p.x + w);
+      y2 = Math.max(y2, p.y + h);
+    }
+    return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+  }
+
+  /* ============================================================
+     画布绘制
+     ============================================================ */
+  function drawBackground(c) {
+    const w = ui.stageCssW;
+    const h = ui.stageCssH;
+    const g = c.createLinearGradient(0, 0, w, h);
+    g.addColorStop(0, '#080d15');
+    g.addColorStop(1, '#06090f');
+    c.fillStyle = g;
+    c.fillRect(0, 0, w, h);
+    c.save();
+    c.fillStyle = 'rgba(148,163,184,0.16)';
+    const step = 40;
+    for (let wx = Math.ceil(WORLD_VIEW.x / step) * step; wx <= WORLD_VIEW.x + WORLD_VIEW.w; wx += step) {
+      for (let wy = Math.ceil(WORLD_VIEW.y / step) * step; wy <= WORLD_VIEW.y + WORLD_VIEW.h; wy += step) {
+        const p = worldToScreen(wx, wy);
+        c.beginPath();
+        c.arc(p.x, p.y, 1, 0, Math.PI * 2);
+        c.fill();
+      }
+    }
+    c.restore();
+  }
+
+  function drawScreen(c, device, rect) {
+    const cam = ui.camera;
+    const p = worldToScreen(rect.x, rect.y);
+    const w = rect.w * cam.scale;
+    const h = rect.h * cam.scale;
+    const x = p.x;
+    const y = p.y;
+    const online = device.online;
+    const isPointer = online && state.pointerDeviceId === device.id && state.pointerScreenId === rect.screenId;
+    const isFocus = online && state.focusDeviceId === device.id && state.focusScreenId === rect.screenId;
+    const color = device.color;
+
+    // 屏幕底与阴影
+    c.save();
+    c.shadowColor = 'rgba(0,0,0,0.55)';
+    c.shadowBlur = 14;
+    c.shadowOffsetY = 5;
+    roundRectPath(c, x, y, w, h, 8);
+    if (online) {
+      const g = c.createLinearGradient(x, y, x, y + h);
+      g.addColorStop(0, hexToRgba(color, 0.16));
+      g.addColorStop(0.35, 'rgba(12,19,28,0.97)');
+      g.addColorStop(1, 'rgba(9,14,21,0.97)');
+      c.fillStyle = g;
+    } else {
+      c.fillStyle = 'rgba(18,24,32,0.94)';
+    }
+    c.fill();
+    c.restore();
+
+    // 焦点 / 鼠标所在屏 的柔和底色
+    if (isFocus) {
+      roundRectPath(c, x, y, w, h, 8);
+      c.fillStyle = 'rgba(34,211,238,0.07)';
+      c.fill();
+    }
+    if (isPointer) {
+      roundRectPath(c, x, y, w, h, 8);
+      c.fillStyle = 'rgba(251,191,36,0.06)';
+      c.fill();
+    }
+
+    // 基础边框
+    roundRectPath(c, x + 0.7, y + 0.7, w - 1.4, h - 1.4, 7.5);
+    c.lineWidth = 1.3;
+    if (online) {
+      c.setLineDash([]);
+      c.strokeStyle = hexToRgba(color, 0.55);
+    } else {
+      c.setLineDash([5, 4]);
+      c.strokeStyle = 'rgba(100,116,139,0.55)';
+    }
+    c.stroke();
+    c.setLineDash([]);
+
+    // 鼠标所在屏：琥珀色边框 + 柔光
+    if (isPointer) {
+      c.save();
+      c.shadowColor = 'rgba(251,191,36,0.75)';
+      c.shadowBlur = 10;
+      roundRectPath(c, x + 1.6, y + 1.6, w - 3.2, h - 3.2, 7);
+      c.strokeStyle = 'rgba(251,191,36,0.88)';
+      c.lineWidth = 1.8;
+      c.stroke();
+      c.restore();
+    }
+
+    // 焦点屏幕：青色边框 + 光晕（与鼠标所在屏重合时用内缩边框区分两者）
+    if (isFocus) {
+      c.save();
+      c.shadowColor = 'rgba(34,211,238,0.85)';
+      c.shadowBlur = 12;
+      const inset = isPointer ? 4.2 : 1.6;
+      roundRectPath(c, x + inset, y + inset, w - inset * 2, h - inset * 2, 6);
+      c.strokeStyle = '#22d3ee';
+      c.lineWidth = 2.2;
+      c.stroke();
+      c.restore();
+    }
+
+    // 屏幕内容（裁剪在圆角矩形内）
+    c.save();
+    roundRectPath(c, x, y, w, h, 8);
+    c.clip();
+
+    c.textAlign = 'left';
+    c.textBaseline = 'alphabetic';
+    c.font = '700 11px "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif';
+    c.fillStyle = online ? '#f1f5f9' : '#94a3b8';
+    c.fillText(device.name, x + 9, y + 16, Math.max(24, w - 18));
+
+    c.font = '500 8.8px "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif';
+    c.fillStyle = online ? 'rgba(148,163,184,0.95)' : '#64748b';
+    c.fillText(rect.label + ' · ' + rect.physicalText, x + 9, y + 28, Math.max(24, w - 18));
+
+    c.strokeStyle = 'rgba(148,163,184,0.12)';
+    c.lineWidth = 1;
+    c.beginPath();
+    c.moveTo(x + 8, y + 35);
+    c.lineTo(x + w - 8, y + 35);
+    c.stroke();
+
+    const metrics = getScreenTextMetrics(rect.screenId);
+    const rawScroll = state.screenScrolls[rect.screenId] || 0;
+    const scroll = clamp(rawScroll, 0, metrics.maxScroll);
+    if (rawScroll > metrics.maxScroll) state.screenScrolls[rect.screenId] = scroll;
+
+    const textLeft = x + 9;
+    const textTop = y + 38;
+    c.font = TEXT_FONT;
+    c.fillStyle = online ? (isFocus ? '#e4f6fc' : '#aebdd0') : '#5b6b80';
+    for (let i = 0; i < metrics.visible; i++) {
+      const line = metrics.wrapped[scroll + i];
+      if (line === undefined) break;
+      c.fillText(line, textLeft, textTop + i * TEXT_LINE_H + 10, Math.max(20, w - 21));
+    }
+
+    // 迷你滚动条：只有出现滚动时才显示
+    if (online && metrics.maxScroll > 0) {
+      const trackX = x + w - 8;
+      const trackTop = textTop + 2;
+      const trackH = Math.max(10, h - 64);
+      const thumbH = Math.max(10, trackH * metrics.visible / Math.max(1, metrics.wrapped.length));
+      const thumbY = trackTop + (trackH - thumbH) * (scroll / metrics.maxScroll);
+      c.fillStyle = 'rgba(148,163,184,0.14)';
+      roundRectPath(c, trackX, trackTop, 3, trackH, 1.5);
+      c.fill();
+      c.fillStyle = isFocus ? 'rgba(34,211,238,0.78)' : isPointer ? 'rgba(251,191,36,0.78)' : 'rgba(148,163,184,0.48)';
+      roundRectPath(c, trackX, thumbY, 3, thumbH, 1.5);
+      c.fill();
+    }
+
+    // 离线置灰遮罩
+    if (!online) {
+      roundRectPath(c, x, y, w, h, 8);
+      c.fillStyle = 'rgba(15,23,42,0.32)';
+      c.fill();
+    }
+    c.restore();
+  }
+
+  function drawInternalSeams(c, now) {
+    const flashing = now < ui.seamsHighlightUntil;
+    for (const device of state.devices) {
+      if (!device.online) continue;
+      const rects = L.getDeviceRects(device);
+      if (rects.length < 2) continue;
+      for (let i = 0; i < rects.length; i++) {
+        for (let j = i + 1; j < rects.length; j++) {
+          const a = rects[i];
+          const b = rects[j];
+          let seg = null;
+          if (Math.abs((a.x + a.w) - b.x) <= 0.5) {
+            const y1 = Math.max(a.y, b.y);
+            const y2 = Math.min(a.y + a.h, b.y + b.h);
+            if (y2 - y1 >= 2) seg = { x1: (a.x + a.w + b.x) / 2, y1: y1, x2: (a.x + a.w + b.x) / 2, y2: y2, axis: 'v' };
+          } else if (Math.abs((b.x + b.w) - a.x) <= 0.5) {
+            const y1 = Math.max(a.y, b.y);
+            const y2 = Math.min(a.y + a.h, b.y + b.h);
+            if (y2 - y1 >= 2) seg = { x1: (b.x + b.w + a.x) / 2, y1: y1, x2: (b.x + b.w + a.x) / 2, y2: y2, axis: 'v' };
+          }
+          if (!seg && Math.abs((a.y + a.h) - b.y) <= 0.5) {
+            const x1 = Math.max(a.x, b.x);
+            const x2 = Math.min(a.x + a.w, b.x + b.w);
+            if (x2 - x1 >= 2) seg = { x1: x1, y1: (a.y + a.h + b.y) / 2, x2: x2, y2: (a.y + a.h + b.y) / 2, axis: 'h' };
+          } else if (!seg && Math.abs((b.y + b.h) - a.y) <= 0.5) {
+            const x1 = Math.max(a.x, b.x);
+            const x2 = Math.min(a.x + a.w, b.x + b.w);
+            if (x2 - x1 >= 2) seg = { x1: x1, y1: (b.y + b.h + a.y) / 2, x2: x2, y2: (b.y + b.h + a.y) / 2, axis: 'h' };
+          }
+          if (!seg) continue;
+
+          const p1 = worldToScreen(seg.x1, seg.y1);
+          const p2 = worldToScreen(seg.x2, seg.y2);
+          c.save();
+          c.setLineDash([4, 4]);
+          c.lineWidth = flashing ? 2.2 : 1.4;
+          c.strokeStyle = flashing ? 'rgba(203,213,225,0.96)' : 'rgba(100,116,139,0.82)';
+          c.beginPath();
+          c.moveTo(p1.x, p1.y);
+          c.lineTo(p2.x, p2.y);
+          c.stroke();
+          c.restore();
+
+          const labelAnchor = worldToScreen((seg.x1 + seg.x2) / 2, (seg.y1 + seg.y2) / 2);
+          drawPill(c, labelAnchor.x, labelAnchor.y,
+            flashing ? '内接缝 · 仍不发光（非共享边）' : '内接缝 · 非共享边', {
+              bg: 'rgba(8,12,18,0.88)',
+              border: flashing ? 'rgba(203,213,225,0.7)' : 'rgba(100,116,139,0.42)',
+              color: flashing ? '#f1f5f9' : '#94a3b8',
+              font: '600 8.2px "Segoe UI", "Noto Sans SC", sans-serif',
+              height: 14,
+              padX: 5,
+              radius: 4,
+              clamp: true
+            });
+        }
+      }
+    }
+  }
+
+  function drawSharedEdges(c, edges, now) {
+    for (const edge of edges) {
+      const p1 = worldToScreen(edge.x1, edge.y1);
+      const p2 = worldToScreen(edge.x2, edge.y2);
+      const flash = ui.edgeFlash && ui.edgeFlash.edgeId === edge.id && now < ui.edgeFlash.until;
+      const blocked = ui.blockFlash && ui.blockFlash.edgeId === edge.id && now < ui.blockFlash.until;
+      c.save();
+      c.lineCap = 'round';
+      c.shadowColor = blocked ? 'rgba(248,113,113,0.9)' : 'rgba(251,191,36,0.68)';
+      c.shadowBlur = flash ? 18 : 11;
+      c.strokeStyle = blocked ? 'rgba(248,113,113,0.22)' : flash ? 'rgba(253,230,138,0.3)' : 'rgba(251,191,36,0.18)';
+      c.lineWidth = 10;
+      c.beginPath();
+      c.moveTo(p1.x, p1.y);
+      c.lineTo(p2.x, p2.y);
+      c.stroke();
+
+      c.shadowBlur = 0;
+      c.strokeStyle = blocked ? '#f87171' : '#fbbf24';
+      c.lineWidth = flash ? 4 : 3;
+      c.beginPath();
+      c.moveTo(p1.x, p1.y);
+      c.lineTo(p2.x, p2.y);
+      c.stroke();
+
+      c.strokeStyle = blocked ? '#fecaca' : '#fef3c7';
+      c.lineWidth = 1.2;
+      c.beginPath();
+      c.moveTo(p1.x, p1.y);
+      c.lineTo(p2.x, p2.y);
+      c.stroke();
+
+      c.fillStyle = blocked ? '#f87171' : '#fbbf24';
+      for (const p of [p1, p2]) {
+        c.beginPath();
+        c.arc(p.x, p.y, 2.6, 0, Math.PI * 2);
+        c.fill();
+      }
+      c.restore();
+
+      const mid = worldToScreen((edge.x1 + edge.x2) / 2, (edge.y1 + edge.y2) / 2);
+      let label = '共享边 · ' + Math.round(edge.length);
+      let bg = 'rgba(22,15,4,0.92)';
+      let border = 'rgba(251,191,36,0.62)';
+      let color = '#fcd34d';
+      if (state.edgeBuffer && state.edgeBufferEdgeKey === edge.id && state.edgeBufferProgress > 0) {
+        label = '缓冲 ' + Math.round(state.edgeBufferProgress) + '/' + L.EDGE_BUFFER_THRESHOLD + ' px';
+        bg = 'rgba(34,12,14,0.94)';
+        border = 'rgba(248,113,113,0.68)';
+        color = '#fecaca';
+      } else if (blocked) {
+        label = '已拦住';
+        bg = 'rgba(42,12,14,0.95)';
+        border = 'rgba(248,113,113,0.82)';
+        color = '#fecaca';
+      } else if (state.focusLocked) {
+        label = '共享边 · 锁定中';
+      }
+      drawPill(c, mid.x, mid.y, label, {
+        bg: bg, border: border, color: color,
+        font: '700 8.4px "Segoe UI", "Noto Sans SC", sans-serif',
+        height: 15, padX: 5, radius: 4, clamp: true
+      });
+    }
+  }
+
+  function drawGuides(c) {
+    const guides = ui.drag ? (ui.drag.guides || []) : (ui.guides || []);
+    if (!guides.length) return;
+    c.save();
+    c.setLineDash([7, 5]);
+    c.lineWidth = 1.4;
+    c.strokeStyle = 'rgba(34,211,238,0.9)';
+    c.shadowColor = 'rgba(34,211,238,0.6)';
+    c.shadowBlur = 8;
+    for (const g of guides) {
+      let a, b;
+      if (g.axis === 'v') {
+        a = worldToScreen(g.pos, g.a);
+        b = worldToScreen(g.pos, g.b);
+      } else {
+        a = worldToScreen(g.a, g.pos);
+        b = worldToScreen(g.b, g.pos);
+      }
+      c.beginPath();
+      c.moveTo(a.x, a.y);
+      c.lineTo(b.x, b.y);
+      c.stroke();
+    }
+    c.restore();
+  }
+
+  function drawOverlapFlash(c, now) {
+    const f = ui.overlapFlash;
+    if (!f || now > f.until) return;
+    const device = state.devices.find(function (d) { return d.id === f.deviceId; });
+    if (!device) return;
+    const rects = L.getDeviceRects(device);
+    if (!rects.length) return;
+    const pulse = 0.5 + 0.5 * Math.sin(now / 45);
+    const cam = ui.camera;
+    for (const rect of rects) {
+      const p = worldToScreen(rect.x, rect.y);
+      const w = rect.w * cam.scale;
+      const h = rect.h * cam.scale;
+      c.save();
+      roundRectPath(c, p.x, p.y, w, h, 8);
+      c.fillStyle = 'rgba(248,113,113,' + (0.12 + pulse * 0.14) + ')';
+      c.fill();
+      c.strokeStyle = 'rgba(248,113,113,0.92)';
+      c.lineWidth = 2.4;
+      c.stroke();
+      c.restore();
+    }
+    const bb = rectsToScreenBBox(rects);
+    drawPill(c, bb.x + bb.w / 2, Math.max(12, bb.y - 12), '禁止重叠 · 已阻止并推开', {
+      bg: 'rgba(46,12,14,0.95)',
+      border: 'rgba(248,113,113,0.82)',
+      color: '#fecaca',
+      font: '700 9px "Segoe UI", "Noto Sans SC", sans-serif',
+      height: 17, padX: 7, radius: 5, clamp: true
+    });
+  }
+
+  function drawScreenBadges(c) {
+    const cam = ui.camera;
+    for (const device of state.devices) {
+      if (!device.online) continue;
+      for (const rect of L.getDeviceRects(device)) {
+        const p = worldToScreen(rect.x, rect.y);
+        const w = rect.w * cam.scale;
+        const isPointer = state.pointerDeviceId === device.id && state.pointerScreenId === rect.screenId;
+        const isFocus = state.focusDeviceId === device.id && state.focusScreenId === rect.screenId;
+        if (!isPointer && !isFocus) continue;
+        const narrow = w < 136;
+        const font = narrow ? BADGE_FONT_NARROW : BADGE_FONT;
+        const padX = narrow ? 4 : 6;
+        const h = narrow ? 15 : 16;
+        const y = p.y + (rect.h * cam.scale) - (narrow ? 11 : 12);
+        if (isFocus) {
+          drawPill(c, Math.max(4, p.x + 5), y, '焦点屏幕', {
+            bg: 'rgba(6,24,30,0.96)', border: '#22d3ee', color: '#a5f3fc',
+            font: font, height: h, padX: padX, align: 'left', radius: 5, clamp: true
+          });
+        }
+        if (isPointer) {
+          drawPill(c, Math.min(ui.stageCssW - 4, p.x + w - 5), y, '鼠标所在屏', {
+            bg: 'rgba(30,21,5,0.96)', border: '#fbbf24', color: '#fde68a',
+            font: font, height: h, padX: padX, align: 'right', radius: 5, clamp: true
+          });
+        }
+      }
+    }
+  }
+
+  function rectsTouchWithMinOverlap(rectsA, rectsB) {
+    for (const a of rectsA) {
+      for (const b of rectsB) {
+        if ((Math.abs((a.x + a.w) - b.x) <= 0.5 || Math.abs((b.x + b.w) - a.x) <= 0.5) &&
+            Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y) >= L.MIN_OVERLAP - 1e-6) return true;
+        if ((Math.abs((a.y + a.h) - b.y) <= 0.5 || Math.abs((b.y + b.h) - a.y) <= 0.5) &&
+            Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x) >= L.MIN_OVERLAP - 1e-6) return true;
+      }
+    }
+    return false;
+  }
+
+  function drawDeviceStateBadges(c, edges) {
+    for (const device of state.devices) {
+      const rects = L.getDeviceRects(device);
+      if (!rects.length) continue;
+      const bb = rectsToScreenBBox(rects);
+      if (!device.online) {
+        drawPill(c, bb.x + 2, Math.max(10, bb.y - 12), '离线 · 原地置灰占位', {
+          bg: 'rgba(15,20,27,0.94)', border: 'rgba(100,116,139,0.55)', color: '#94a3b8',
+          font: '700 9px "Segoe UI", "Noto Sans SC", sans-serif',
+          height: 16, padX: 6, radius: 5, align: 'left', clamp: true
+        });
+        continue;
+      }
+      const count = edges.filter(function (e) {
+        return e.deviceIdA === device.id || e.deviceIdB === device.id;
+      }).length;
+      if (count === 0) {
+        let offlineTouch = false;
+        for (const other of state.devices) {
+          if (other.online) continue;
+          const otherRects = L.getDeviceRects(other);
+          if (otherRects.length && rectsTouchWithMinOverlap(rects, otherRects)) { offlineTouch = true; break; }
+        }
+        drawPill(c, bb.x + 2, Math.max(10, bb.y - 12), offlineTouch ? '相邻设备离线 · 0 生效共享边' : '已拖开悬空 · 0 共享边', {
+          bg: 'rgba(15,23,42,0.94)', border: 'rgba(148,163,184,0.5)', color: '#cbd5e1',
+          font: '700 9px "Segoe UI", "Noto Sans SC", sans-serif',
+          height: 16, padX: 6, radius: 5, align: 'left', clamp: true
+        });
+      }
+    }
+  }
+
+  function drawRipples(c, now) {
+    ui.ripples = ui.ripples.filter(function (r) { return now - r.start < 650; });
+    for (const r of ui.ripples) {
+      const t = clamp((now - r.start) / 650, 0, 1);
+      const p = worldToScreen(r.x, r.y);
+      const radius = 5 + t * 26;
+      c.save();
+      c.beginPath();
+      c.arc(p.x, p.y, radius, 0, Math.PI * 2);
+      c.strokeStyle = 'rgba(' + r.rgb + ',' + (1 - t) * 0.85 + ')';
+      c.lineWidth = 2;
+      c.stroke();
+      c.beginPath();
+      c.arc(p.x, p.y, 3, 0, Math.PI * 2);
+      c.fillStyle = 'rgba(' + r.rgb + ',' + (1 - t) * 0.55 + ')';
+      c.fill();
+      c.restore();
+    }
+  }
+
+  function drawCursor(c) {
+    if (ui.stageMode !== 'experience') return;
+    const p = worldToScreen(state.cursorX, state.cursorY);
+    c.save();
+    c.translate(p.x, p.y);
+    // 鼠标所在屏 的琥珀色柔光
+    c.beginPath();
+    c.arc(3, 7, 13, 0, Math.PI * 2);
+    c.fillStyle = 'rgba(251,191,36,0.10)';
+    c.fill();
+    c.strokeStyle = 'rgba(251,191,36,0.5)';
+    c.lineWidth = 1;
+    c.stroke();
+    // 清晰箭头
+    c.shadowColor = 'rgba(0,0,0,0.7)';
+    c.shadowBlur = 6;
+    c.shadowOffsetY = 2;
+    c.beginPath();
+    c.moveTo(0, 0);
+    c.lineTo(0, 17);
+    c.lineTo(4.4, 12.7);
+    c.lineTo(7.4, 19.4);
+    c.lineTo(10.6, 18.1);
+    c.lineTo(7.5, 11.4);
+    c.lineTo(13.4, 11.2);
+    c.closePath();
+    c.fillStyle = '#f8fafc';
+    c.fill();
+    c.shadowColor = 'transparent';
+    c.shadowBlur = 0;
+    c.shadowOffsetY = 0;
+    c.strokeStyle = '#0b1220';
+    c.lineWidth = 1.5;
+    c.stroke();
+    c.restore();
+  }
+
+  function drawStage(now) {
+    if (!ctx || !ui.stageCssW || !ui.stageCssH) return;
+    const dpr = ui.dpr || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, ui.stageCssW, ui.stageCssH);
+    drawBackground(ctx);
+    const ordered = state.devices.slice().sort(function (a, b) {
+      return (a.online ? 1 : 0) - (b.online ? 1 : 0);
+    });
+    for (const device of ordered) {
+      for (const rect of L.getDeviceRects(device)) drawScreen(ctx, device, rect);
+    }
+    drawInternalSeams(ctx, now);
+    const edges = L.computeSharedEdges(state.devices);
+    drawSharedEdges(ctx, edges, now);
+    drawGuides(ctx);
+    drawOverlapFlash(ctx, now);
+    drawScreenBadges(ctx);
+    drawDeviceStateBadges(ctx, edges);
+    drawRipples(ctx, now);
+    drawCursor(ctx);
+  }
+
+  function frame(now) {
+    drawStage(now);
+    requestAnimationFrame(frame);
+  }
+
+  /* ============================================================
+     状态面板 / 控件 / 场景渲染
+     ============================================================ */
+  function renderPanel() {
+    const edges = L.computeSharedEdges(state.devices);
+    const ptrInfo = L.getScreenInfo(state.devices, state.pointerScreenId);
+    const focusInfo = L.getScreenInfo(state.devices, state.focusScreenId);
+    const ptrName = ptrInfo ? ptrInfo.fullName : '未知屏幕';
+    const focusName = focusInfo ? focusInfo.fullName : '未知屏幕';
+    const separated = state.pointerDeviceId !== state.focusDeviceId || state.pointerScreenId !== state.focusScreenId;
+    const mainDev = state.devices.find(function (d) { return d.id === 'ubuntu-main'; });
+    const plugged = mainDev.externalPlugged !== false;
+    const anchorCount = mainDev.layoutAnchors ? Object.keys(mainDev.layoutAnchors).length : 0;
+
+    let bufferText = state.edgeBuffer ? '开启（额外推入 ' + L.EDGE_BUFFER_THRESHOLD + ' px 才跨屏）' : '未开启';
+    if (state.edgeBuffer && state.edgeBufferProgress > 0) {
+      bufferText += ' · 当前已推入 ' + Math.round(state.edgeBufferProgress) + ' / ' + L.EDGE_BUFFER_THRESHOLD + ' px';
+    }
+
+    const scrollParts = [];
+    for (const d of state.devices) {
+      if (!d.online) continue;
+      for (const r of L.getDeviceRects(d)) {
+        const sc = state.screenScrolls[r.screenId] || 0;
+        const shortName = d.id === 'ubuntu-main' ? r.label : d.name;
+        scrollParts.push(shortName + ' ' + sc + ' 行');
+      }
+    }
+
+    const onlineChips = state.devices.map(function (d) {
+      return '<span class="online-chip' + (d.online ? '' : ' off') + '"><i></i>' + esc(d.name) + ' · ' + (d.online ? '在线' : '离线') + '</span>';
+    }).join('');
+
+    const heldText = state.heldKeys && state.heldKeys.length
+      ? state.heldKeys.map(function (k) { return '<kbd>' + esc(k) + '</kbd>'; }).join(' ')
+      : '<span class="v dim">无</span>';
+
+    const edgeHtml = edges.length
+      ? edges.map(function (e) {
+          const a = L.getScreenInfo(state.devices, e.screenA.screenId);
+          const b = L.getScreenInfo(state.devices, e.screenB.screenId);
+          const aName = a ? a.fullName : e.screenA.screenId;
+          const bName = b ? b.fullName : e.screenB.screenId;
+          return '<li>' + esc(aName) + '（' + L.SIDE_LABELS[e.screenA.side] + '） ↔ ' + esc(bName) + '（' + L.SIDE_LABELS[e.screenB.side] + '）' +
+            '<span class="edge-meta">' + (e.axis === 'v' ? '垂直贴合' : '水平贴合') + ' · 重合长度 ' + Math.round(e.length) + ' 单位</span></li>';
+        }).join('')
+      : '<li class="empty">当前没有生效共享边（设备离线或本机屏组已拖开悬空）。</li>';
+
+    $('panelScroll').innerHTML =
+      '<div class="summary-box">' +
+        '<div class="summary-label">最近一次动作变化说明</div>' +
+        '<p class="summary-text">' + esc(state.lastActionSummary || '') + '</p>' +
+      '</div>' +
+      '<div class="kv-group">' +
+        '<div class="kv"><span class="k">鼠标所在屏</span><span class="v amber">' + esc(ptrName) + '</span></div>' +
+        '<div class="kv"><span class="k">焦点屏幕</span><span class="v cyan">' + esc(focusName) + '</span></div>' +
+        '<div class="kv"><span class="k">鼠标与焦点分离</span><span class="v">' +
+          (separated
+            ? '<span class="sep-badge yes">是</span><span class="sub">鼠标所在屏：' + esc(ptrName) + '；焦点屏幕：' + esc(focusName) + '（键盘输入只进焦点屏幕）</span>'
+            : '<span class="sep-badge no">否</span><span class="sub">鼠标所在屏与焦点屏幕是同一块屏幕</span>') +
+        '</span></div>' +
+        '<div class="kv"><span class="k">焦点模式</span><span class="v">' +
+          (state.focusMode === 'click' ? '点击切换焦点屏幕（默认）' : '跟随鼠标所在屏') +
+        '</span></div>' +
+        '<div class="kv"><span class="k">焦点锁定</span><span class="v' + (state.focusLocked ? ' red' : '') + '">' +
+          (state.focusLocked ? '开启（撞共享边会被拦住）' : '未开启') +
+        '</span></div>' +
+        '<div class="kv"><span class="k">边缘缓冲</span><span class="v' + (state.edgeBuffer ? ' amber' : '') + '">' + esc(bufferText) + '</span></div>' +
+      '</div>' +
+      '<div class="edges-box">' +
+        '<div class="edges-title"><span>生效共享边</span><b>' + edges.length + ' 条</b></div>' +
+        '<ul class="edge-list">' + edgeHtml + '</ul>' +
+      '</div>' +
+      '<div class="kv-group">' +
+        '<div class="kv"><span class="k">快捷键直切</span><span class="v">' +
+          (state.shortcutMoveCursor ? '直切时同时移动鼠标' : '只切换焦点屏幕，不移动鼠标') +
+        '</span></div>' +
+        '<div class="kv"><span class="k">顶部竖屏</span><span class="v">' +
+          (plugged ? '已连接（顶部竖屏 + 底部横屏）' : '已拔掉（当前仅底部横屏）') +
+          '<span class="sub">当前屏幕组合：' + (plugged ? '双屏' : '单屏') + ' · 已记忆排布组合 ' + anchorCount + ' 套</span>' +
+        '</span></div>' +
+        '<div class="kv"><span class="k">设备在线情况</span><span class="v"><span class="online-chips">' + onlineChips + '</span></span></div>' +
+        '<div class="kv"><span class="k">当前按下按键</span><span class="v">' + heldText + '</span></div>' +
+        '<div class="kv"><span class="k">滚轮滚动位置</span><span class="v dim" style="font-size:9.6px">' + esc(scrollParts.join(' · ')) + '</span></div>' +
+      '</div>';
+  }
+
+  function renderControls() {
+    $('modeArrange').classList.toggle('is-active', ui.stageMode === 'arrange');
+    $('modeArrange').classList.toggle('is-arrange', ui.stageMode === 'arrange');
+    $('modeExperience').classList.toggle('is-active', ui.stageMode === 'experience');
+    $('modeExperience').classList.toggle('is-arrange', false);
+
+    $('fmClick').classList.toggle('is-active', state.focusMode === 'click');
+    $('fmFollow').classList.toggle('is-active', state.focusMode === 'follow');
+
+    const lockBtn = $('btnFocusLock');
+    lockBtn.textContent = '焦点锁定：' + (state.focusLocked ? '开' : '关');
+    lockBtn.classList.toggle('is-amber', state.focusLocked);
+    lockBtn.classList.toggle('is-active', state.focusLocked);
+
+    const bufBtn = $('btnEdgeBuffer');
+    bufBtn.textContent = '边缘缓冲：' + (state.edgeBuffer ? '开' : '关');
+    bufBtn.classList.toggle('is-amber', state.edgeBuffer);
+    bufBtn.classList.toggle('is-active', state.edgeBuffer);
+
+    const mainDev = state.devices.find(function (d) { return d.id === 'ubuntu-main'; });
+    const plugged = mainDev.externalPlugged !== false;
+    const extBtn = $('btnExternal');
+    extBtn.textContent = '拔插倒 T 顶部竖屏：' + (plugged ? '已连接' : '已拔掉');
+    extBtn.title = plugged ? '点击拔掉 Ubuntu 主力本顶部竖屏' : '点击插回 Ubuntu 主力本顶部竖屏';
+    extBtn.classList.toggle('is-amber', !plugged);
+
+    document.querySelectorAll('[data-action="toggle-online"]').forEach(function (btn) {
+      const dev = state.devices.find(function (d) { return d.id === btn.dataset.device; });
+      if (!dev) return;
+      btn.innerHTML = '<span class="dot"></span>' + esc(dev.name) + ' · ' + (dev.online ? '在线' : '离线');
+      btn.classList.toggle('is-offline', !dev.online);
+    });
+
+    document.querySelectorAll('[data-action="shortcut"]').forEach(function (btn) {
+      const dev = state.devices.find(function (d) { return d.id === btn.dataset.device; });
+      if (!dev) return;
+      btn.classList.toggle('is-active', state.focusDeviceId === dev.id);
+      btn.classList.toggle('is-offline', !dev.online);
+    });
+
+    const moveBtn = $('btnShortcutMove');
+    moveBtn.textContent = '直切时移动鼠标：' + (state.shortcutMoveCursor ? '开' : '关');
+    moveBtn.classList.toggle('is-active', state.shortcutMoveCursor);
+
+    const onlineCount = state.devices.filter(function (d) { return d.online; }).length;
+    const chip = $('onlineCountChip');
+    if (chip) chip.textContent = onlineCount + ' / ' + state.devices.length + ' 台设备在线';
+
+    stageWrap.dataset.mode = ui.stageMode;
+    $('hudModeText').textContent = ui.stageMode === 'arrange'
+      ? '拖拽全局排布：抓住任意本机屏组整体移动，磁吸贴边，禁止重叠'
+      : '体验跨屏与焦点：移动虚拟鼠标跨过共享边，滚轮滚动鼠标所在屏，键盘输入进入焦点屏幕';
+    $('footHint').innerHTML = ui.stageMode === 'arrange'
+      ? '在画布上按住任意<strong>本机屏组</strong>拖动；贴在别的<strong>设备</strong>边缘即生成高亮<strong>共享边</strong>，拖开悬空则共享边消失。'
+      : '滑过<strong>共享边</strong>移动鼠标：滚轮只滚<strong>鼠标所在屏</strong>，键盘只进<strong>焦点屏幕</strong>，点击切<strong>焦点屏幕</strong>；<kbd>Alt+1/2/3</kbd> 直切，<kbd>Ctrl+Alt+Backspace</kbd> 逃生。';
+  }
+
+  /* ============================================================
+     引导场景定义
+     ============================================================ */
+  function freshState(summary) {
+    state = L.createInitialState();
+    if (summary) state.lastActionSummary = summary;
+    ui.ripples = [];
+    ui.guides = [];
+    ui.drag = null;
+    ui.overlapFlash = null;
+    ui.blockFlash = null;
+    ui.edgeFlash = null;
+    ui.seamsHighlightUntil = 0;
+    ui.insideStage = false;
+    canvas.classList.remove('is-dragging', 'can-grab');
+  }
+
+  const SCENARIOS = [
+    {
+      id: 's1',
+      tab: '场景 1：倒 T 形贴凹槽',
+      mode: 'arrange',
+      cleanSummary: '场景 1 已重置：Ubuntu 主力本（倒 T 形）居中，Windows 工作站在右侧，Ubuntu 副机在左侧；共 2 条共享边。',
+      desc: '把刚性的倒 T 形<b>本机屏组</b>留在原位，把 Windows 工作站从右侧拖进倒 T 形上方的凹槽。观察磁吸同时贴合顶部竖屏与底部横屏：不同<b>设备</b>之间的外轮廓紧贴会亮起琥珀色<b>共享边</b>，而同一<b>设备</b>内部顶部竖屏与底部横屏之间的内接缝保持暗色虚线。最后把 Windows 工作站拖到空地，确认悬空后共享边归零。',
+      steps: [
+        {
+          label: '重置为干净初始排布',
+          run: function () {
+            ui.stageMode = 'arrange';
+            freshState('已重置为干净初始排布：3 台设备在线，Ubuntu 主力本呈倒 T 形，共 2 条生效共享边。');
+          }
+        },
+        {
+          label: '把 Windows 工作站拖进倒 T 形凹槽',
+          run: function () {
+            const res = L.positionDevice(state, 'win-desk', 184, 14, 18);
+            ui.guides = res.guides || [];
+            ui.edgeFlash = null;
+            state.lastActionSummary = '「Windows 工作站」磁吸贴进倒 T 形凹槽：左缘贴合顶部竖屏、下缘贴合底部横屏，与 Ubuntu 主力本形成 2 条共享边；当前共有 3 条生效共享边。';
+          }
+        },
+        {
+          label: '验证内接缝不变亮',
+          run: function () {
+            ui.guides = [];
+            ui.seamsHighlightUntil = nowMs() + 2600;
+            const edges = L.computeSharedEdges(state.devices);
+            state.lastActionSummary = '检查内接缝：Ubuntu 主力本顶部竖屏与底部横屏之间的接缝属于同一本机屏组内部，永远不会生成共享边；当前生效共享边仍为 ' + edges.length + ' 条。';
+          }
+        },
+        {
+          label: '把 Windows 工作站拖开悬空，取消共享边',
+          run: function () {
+            ui.seamsHighlightUntil = 0;
+            L.positionDevice(state, 'win-desk', 330, 168, 18);
+            ui.guides = [];
+            state.lastActionSummary = '「Windows 工作站」已拖开悬空：它与 Ubuntu 主力本的 2 条共享边全部消失，仅剩 Ubuntu 副机 ↔ Ubuntu 主力本 1 条共享边。';
+          }
+        }
+      ]
+    },
+    {
+      id: 's2',
+      tab: '场景 2：点击切换焦点',
+      mode: 'experience',
+      cleanSummary: '场景 2 已重置：焦点模式为「点击切换焦点屏幕」，鼠标所在屏与焦点屏幕都在「Ubuntu 主力本 · 底部横屏」。',
+      desc: '初始为「点击切换<b>焦点屏幕</b>」，<b>鼠标所在屏</b>与<b>焦点屏幕</b>都在 Ubuntu 主力本。把鼠标滑过<b>共享边</b>到 Windows 工作站后，鼠标所在屏变成 Windows，焦点屏幕仍留在 Ubuntu：此时滚轮只滚 Windows 工作站的文本，敲键盘却只进入 Ubuntu 的焦点屏幕。点击 Windows 屏后焦点才切过去，再打字就会进入 Windows。',
+      steps: [
+        {
+          label: '重置为干净初始状态',
+          run: function () {
+            ui.stageMode = 'experience';
+            freshState('场景 2 已重置：焦点模式为「点击切换焦点屏幕」，鼠标所在屏与焦点屏幕都在「Ubuntu 主力本 · 底部横屏」。');
+          }
+        },
+        {
+          label: '鼠标从 Ubuntu 主力本滑到 Windows 工作站',
+          run: function () {
+            const res = L.crossSharedEdge(state, state.cursorX, state.cursorY, 266, 192);
+            if (res.crossed && res.edge) ui.edgeFlash = { edgeId: res.edge.id, until: nowMs() + 1800 };
+            ui.guides = [];
+          }
+        },
+        {
+          label: '滚轮滚动 Windows 屏（焦点仍在 Ubuntu）',
+          run: function () {
+            const metrics = getScreenTextMetrics('win-desk-screen');
+            L.scrollPointerScreen(state, 2, metrics.maxScroll);
+            ui.guides = [];
+          }
+        },
+        {
+          label: '敲键盘打字，验证文字仍进入 Ubuntu 焦点屏幕',
+          run: function () {
+            L.typeText(state, ' 焦点仍在 Ubuntu');
+            autoScrollFocus();
+            ui.guides = [];
+          }
+        },
+        {
+          label: '点击 Windows 屏，把焦点屏幕切过去',
+          run: function () {
+            const res = L.clickPointer(state);
+            ui.ripples.push({ x: state.cursorX, y: state.cursorY, start: nowMs(), rgb: res.focusChanged ? '34,211,238' : '148,163,184' });
+            ui.guides = [];
+          }
+        },
+        {
+          label: '再敲键盘打字，验证文字进入 Windows 焦点屏幕',
+          run: function () {
+            L.typeText(state, ' 现在焦点已切到 Windows');
+            autoScrollFocus();
+            ui.guides = [];
+          }
+        }
+      ]
+    },
+    {
+      id: 's3',
+      tab: '场景 3：焦点锁定与缓冲',
+      mode: 'experience',
+      cleanSummary: '场景 3 已重置：焦点模式为「点击切换焦点屏幕」，焦点锁定与边缘缓冲均未开启。',
+      desc: '先开启<b>焦点锁定</b>，推动鼠标撞向<b>共享边</b>，确认鼠标被拦住、不会切换设备。接着关闭焦点锁定并开启边缘缓冲：轻碰共享边只推入一小段就停住，继续多推一点、累计超过 14 px 后才跨到 Windows 工作站。',
+      steps: [
+        {
+          label: '重置为干净初始状态',
+          run: function () {
+            ui.stageMode = 'experience';
+            freshState('场景 3 已重置：焦点模式为「点击切换焦点屏幕」，焦点锁定与边缘缓冲均未开启。');
+          }
+        },
+        {
+          label: '开启焦点锁定',
+          run: function () {
+            L.setFocusLocked(state, true);
+            ui.guides = [];
+          }
+        },
+        {
+          label: '鼠标撞向共享边，被焦点锁定拦住',
+          run: function () {
+            const res = L.crossSharedEdge(state, state.cursorX, state.cursorY, 276, 192);
+            if (res.edge) ui.blockFlash = { edgeId: res.edge.id, until: nowMs() + 2400 };
+            ui.guides = [];
+          }
+        },
+        {
+          label: '关闭焦点锁定并开启边缘缓冲',
+          run: function () {
+            L.setFocusLocked(state, false);
+            L.setEdgeBuffer(state, true);
+            state.cursorX = 246;
+            state.cursorY = 192;
+            ui.blockFlash = null;
+            ui.edgeFlash = null;
+            ui.guides = [];
+            state.edgeBufferEdgeKey = null;
+            state.edgeBufferProgress = 0;
+            state.lastActionSummary = '已关闭焦点锁定并开启边缘缓冲：鼠标需要向共享边额外推入 ' + L.EDGE_BUFFER_THRESHOLD + ' px 才会跨屏；现在把鼠标退到共享边左侧准备轻碰。';
+          }
+        },
+        {
+          label: '轻碰共享边 6 px：不跨屏',
+          run: function () {
+            L.crossSharedEdge(state, state.cursorX, state.cursorY, 262, 192);
+            ui.guides = [];
+          }
+        },
+        {
+          label: '继续多推一点：累计超过 14 px 后跨屏',
+          run: function () {
+            const res = L.crossSharedEdge(state, state.cursorX, state.cursorY, 274, 192);
+            if (res.crossed && res.edge) ui.edgeFlash = { edgeId: res.edge.id, until: nowMs() + 1500 };
+            ui.guides = [];
+          }
+        }
+      ]
+    },
+    {
+      id: 's4',
+      tab: '场景 4：拔插屏幕与离线',
+      mode: 'arrange',
+      cleanSummary: '场景 4 已重置：Ubuntu 主力本顶部竖屏已连接，3 台设备全部在线，共 2 条共享边。',
+      desc: '先拔掉 Ubuntu 主力本的顶部竖屏，观察<b>本机屏组</b>自动变成单屏并记住这个屏幕组合的<b>全局排布</b>；再插回顶部竖屏，确认按记忆自动还原。最后让排在中间的 Ubuntu 主力本离线：它原地置灰占位，<b>共享边</b>全部失效，左右两侧<b>设备</b>不会自动靠拢合并。',
+      steps: [
+        {
+          label: '重置为干净初始排布',
+          run: function () {
+            ui.stageMode = 'arrange';
+            freshState('场景 4 已重置：Ubuntu 主力本顶部竖屏已连接，3 台设备全部在线，共 2 条共享边。');
+          }
+        },
+        {
+          label: '拔掉 Ubuntu 顶部竖屏，看自动修正',
+          run: function () {
+            L.toggleExternalScreen(state, 'ubuntu-main');
+            state.lastActionSummary = '拔掉「Ubuntu 主力本」顶部竖屏：本机屏组自动变成只剩底部横屏的单屏，并记住该屏幕组合的全局排布位置；底部横屏位置不变，2 条共享边保持完整。';
+            ui.guides = [];
+          }
+        },
+        {
+          label: '插回顶部竖屏，看自动还原',
+          run: function () {
+            L.toggleExternalScreen(state, 'ubuntu-main');
+            state.lastActionSummary = '插回「Ubuntu 主力本」顶部竖屏：按屏幕组合记忆自动还原之前的位置，倒 T 形恢复，邻屏与 2 条共享边保持完整。';
+            ui.guides = [];
+          }
+        },
+        {
+          label: '让中间的 Ubuntu 主力本离线，验证原地置灰',
+          run: function () {
+            const before = state.devices.map(function (d) { return d.id + ':' + d.x + ',' + d.y; }).join('|');
+            L.toggleDeviceOnline(state, 'ubuntu-main');
+            const after = state.devices.map(function (d) { return d.id + ':' + d.x + ',' + d.y; }).join('|');
+            const unchanged = before === after;
+            state.lastActionSummary = '让中间的「Ubuntu 主力本」离线：本机屏组原地置灰占位，2 条共享边全部失效为 0 条；' +
+              (unchanged ? '左侧「Ubuntu 副机」与右侧「Windows 工作站」坐标完全不变，不会自动靠拢合并；' : '') +
+              '鼠标所在屏与焦点屏幕自动落到在线设备「Windows 工作站」。';
+            ui.guides = [];
+          }
+        },
+        {
+          label: '重新让 Ubuntu 主力本上线，恢复共享边',
+          run: function () {
+            L.toggleDeviceOnline(state, 'ubuntu-main');
+            state.lastActionSummary = '「Ubuntu 主力本」重新上线：本机屏组在原位恢复，倒 T 形与 2 条共享边重新生效；相邻设备不需要重新拖动。';
+            ui.guides = [];
+          }
+        }
+      ]
+    }
+  ];
+
+  function currentScenario() {
+    return SCENARIOS.find(function (s) { return s.id === ui.walk.scenarioId; }) || SCENARIOS[0];
+  }
+
+  function selectScenario(id) {
+    const sc = SCENARIOS.find(function (s) { return s.id === id; }) || SCENARIOS[0];
+    ui.walk.scenarioId = sc.id;
+    ui.walk.currentStep = 0;
+    ui.walk.lastDone = -1;
+    ui.stageMode = sc.mode;
+    freshState(sc.cleanSummary);
+    renderAll();
+  }
+
+  function runScenarioStep(index) {
+    const sc = currentScenario();
+    if (index < 0 || index >= sc.steps.length) return;
+    ui.stageMode = sc.mode;
+    freshState(sc.cleanSummary);
+    for (let k = 0; k <= index; k++) sc.steps[k].run();
+    ui.walk.currentStep = index + 1;
+    ui.walk.lastDone = index;
+    renderAll();
+  }
+
+  function renderWalkthrough() {
+    const sc = currentScenario();
+    const tabsEl = $('scenarioTabs');
+    tabsEl.innerHTML = SCENARIOS.map(function (s) {
+      const active = s.id === sc.id;
+      return '<button class="tab-btn' + (active ? ' is-active' : '') + '" type="button" role="tab" aria-selected="' + (active ? 'true' : 'false') + '" data-scenario="' + s.id + '">' + esc(s.tab) + '</button>';
+    }).join('');
+
+    $('walkDesc').innerHTML = sc.desc;
+
+    const circled = ['①', '②', '③', '④', '⑤', '⑥', '⑦', '⑧'];
+    let html = '';
+    sc.steps.forEach(function (step, i) {
+      const done = i <= ui.walk.lastDone;
+      const isNext = i === ui.walk.currentStep;
+      const cls = 'step-btn' + (done ? ' is-done' : '') + (isNext ? ' is-next' : '');
+      const mark = done ? '✓' : (circled[i] || String(i + 1));
+      html += '<button class="' + cls + '" type="button" data-step="' + i + '"><span class="step-mark">' + mark + '</span><span>' + esc(step.label) + '</span></button>';
+    });
+    html += '<button class="btn btn-sm is-ghost" type="button" data-action="replay-scenario" style="margin-left:auto">重播本场景</button>';
+    $('walkSteps').innerHTML = html;
+
+    const doneCount = clamp(ui.walk.lastDone + 1, 0, sc.steps.length);
+    $('walkProgress').textContent = '场景 ' + sc.id.replace('s', '') + ' · 进度 ' + doneCount + ' / ' + sc.steps.length;
+    $('walkNote').textContent = ui.walk.currentStep >= sc.steps.length
+      ? '本场景全部步骤已完成；点「重播本场景」可回到干净初始状态。'
+      : '点击任意步骤按钮即可从干净初始状态重放到该步骤；切换场景标签或点「重播本场景」也会重置到干净初始状态。';
+  }
+
+  function renderAll() {
+    renderPanel();
+    renderControls();
+    renderWalkthrough();
+    drawStage(nowMs());
+  }
+
+  /* ============================================================
+     交互动作与事件
+     ============================================================ */
+  function clearFlash() {
+    ui.blockFlash = null;
+    ui.edgeFlash = null;
+  }
+
+  function setStageMode(mode) {
+    if (mode !== 'arrange' && mode !== 'experience') return;
+    ui.stageMode = mode;
+    ui.drag = null;
+    ui.guides = [];
+    ui.insideStage = false;
+    canvas.classList.remove('is-dragging', 'can-grab');
+    if (mode === 'experience') L.ensureValidPointerFocus(state);
+    renderAll();
+  }
+
+  function resetToClean() {
+    state = L.createInitialState();
+    ui.ripples = [];
+    ui.guides = [];
+    ui.drag = null;
+    ui.overlapFlash = null;
+    ui.blockFlash = null;
+    ui.edgeFlash = null;
+    ui.seamsHighlightUntil = 0;
+    ui.insideStage = false;
+    canvas.classList.remove('is-dragging', 'can-grab');
+    ui.walk.currentStep = 0;
+    ui.walk.lastDone = -1;
+    state.lastActionSummary = '已重置排布与状态：3 台设备在线，Ubuntu 主力本呈倒 T 形，共 2 条共享边；焦点模式为「点击切换焦点屏幕」。';
+    renderAll();
+  }
+
+  function hitOnlineDevice(worldX, worldY) {
+    for (let i = state.devices.length - 1; i >= 0; i--) {
+      const device = state.devices[i];
+      if (!device.online) continue;
+      for (const r of L.getDeviceRects(device)) {
+        if (worldX >= r.x && worldX <= r.x + r.w && worldY >= r.y && worldY <= r.y + r.h) {
+          return { device: device, rect: r };
+        }
+      }
+    }
+    return null;
+  }
+
+  function finishDrag(e) {
+    if (!ui.drag) return;
+    const drag = ui.drag;
+    const device = state.devices.find(function (d) { return d.id === drag.deviceId; });
+    if (e && e.pointerId !== undefined && canvas.hasPointerCapture && canvas.hasPointerCapture(e.pointerId)) {
+      canvas.releasePointerCapture(e.pointerId);
+    }
+    canvas.classList.remove('is-dragging');
+    ui.drag = null;
+    ui.guides = [];
+    if (device && drag.moved) {
+      const res = drag.lastResult;
+      if (res) {
+        if (res.overlapAttempted && res.resolved) {
+          state.lastActionSummary = '禁止重叠：「' + device.name + '」与相邻设备重叠，已自动推开到最近的不重叠位置；当前形成 ' + res.sharedEdgeCount + ' 条共享边（全局共 ' + res.totalSharedEdgeCount + ' 条）。';
+          ui.overlapFlash = { deviceId: device.id, until: nowMs() + 800 };
+        } else if (res.detached) {
+          state.lastActionSummary = '「' + device.name + '」已拖开悬空：当前 0 条共享边（全局共 ' + res.totalSharedEdgeCount + ' 条共享边）。';
+        } else if (res.snapped) {
+          state.lastActionSummary = '「' + device.name + '」已磁吸贴边：形成 ' + res.sharedEdgeCount + ' 条共享边（全局共 ' + res.totalSharedEdgeCount + ' 条共享边）。';
+        } else {
+          state.lastActionSummary = '「' + device.name + '」已移动：形成 ' + res.sharedEdgeCount + ' 条共享边（全局共 ' + res.totalSharedEdgeCount + ' 条共享边）。';
+        }
+      }
+    } else if (device) {
+      state.lastActionSummary = '未移动「' + device.name + '」：本机屏组位置保持不变。';
+    }
+    L.ensureValidPointerFocus(state);
+    renderAll();
+  }
+
+  function moveVirtualPointerTo(wx, wy) {
+    const res = L.crossSharedEdge(state, state.cursorX, state.cursorY, wx, wy);
+    if (res.crossed) {
+      if (res.edge) ui.edgeFlash = { edgeId: res.edge.id, until: nowMs() + 900 };
+      ui.blockFlash = null;
+      return { needPanel: true };
+    }
+    if (res.blocked === 'focusLocked') {
+      if (res.edge) ui.blockFlash = { edgeId: res.edge.id, until: nowMs() + 650 };
+      return { needPanel: true };
+    }
+    if (res.blocked === 'edgeBuffer') return { needPanel: true };
+    if (res.movedWithinDevice && res.screenChanged) {
+      ui.blockFlash = null;
+      return { needPanel: true };
+    }
+    return { needPanel: false };
+  }
+
+  // 控件点击（事件委托）
+  $('controls').addEventListener('click', function (e) {
+    const modeBtn = e.target.closest('[data-mode]');
+    if (modeBtn) {
+      setStageMode(modeBtn.dataset.mode);
+      return;
+    }
+    const fmBtn = e.target.closest('[data-focus-mode]');
+    if (fmBtn) {
+      clearFlash();
+      ui.guides = [];
+      L.setFocusMode(state, fmBtn.dataset.focusMode);
+      renderAll();
+      return;
+    }
+    const actBtn = e.target.closest('[data-action]');
+    if (actBtn) {
+      const action = actBtn.dataset.action;
+      if (action === 'toggle-online') {
+        clearFlash();
+        ui.guides = [];
+        L.toggleDeviceOnline(state, actBtn.dataset.device);
+        renderAll();
+      } else if (action === 'shortcut') {
+        clearFlash();
+        ui.guides = [];
+        const r = L.shortcutFocus(state, actBtn.dataset.device);
+        if (r.ok && r.movedCursor) {
+          ui.ripples.push({ x: state.cursorX, y: state.cursorY, start: nowMs(), rgb: '34,211,238' });
+        }
+        renderAll();
+      }
+      return;
+    }
+    const id = e.target.closest('button') ? e.target.closest('button').id : null;
+    if (!id) return;
+    if (id === 'btnFocusLock') {
+      clearFlash();
+      ui.guides = [];
+      L.setFocusLocked(state, !state.focusLocked);
+      renderAll();
+    } else if (id === 'btnEdgeBuffer') {
+      clearFlash();
+      ui.guides = [];
+      L.setEdgeBuffer(state, !state.edgeBuffer);
+      renderAll();
+    } else if (id === 'btnExternal') {
+      clearFlash();
+      ui.guides = [];
+      L.toggleExternalScreen(state, 'ubuntu-main');
+      renderAll();
+    } else if (id === 'btnEscape') {
+      clearFlash();
+      ui.guides = [];
+      ui.overlapFlash = null;
+      ui.seamsHighlightUntil = 0;
+      L.emergencyEscape(state);
+      ui.ripples.push({ x: state.cursorX, y: state.cursorY, start: nowMs(), rgb: '52,211,153' });
+      renderAll();
+    } else if (id === 'btnReset') {
+      resetToClean();
+    } else if (id === 'btnShortcutMove') {
+      clearFlash();
+      L.setShortcutMoveCursor(state, !state.shortcutMoveCursor);
+      renderAll();
+    }
+  });
+
+  // 画布底部快速输入按钮
+  $('btnSample1').addEventListener('click', function () {
+    clearFlash();
+    ui.guides = [];
+    L.typeText(state, ' 你好，EdgeKvm！');
+    autoScrollFocus();
+    renderAll();
+  });
+  $('btnSample2').addEventListener('click', function () {
+    clearFlash();
+    ui.guides = [];
+    L.typeText(state, '\n—— 键盘输入只进入焦点屏幕');
+    autoScrollFocus();
+    renderAll();
+  });
+  $('btnClearText').addEventListener('click', function () {
+    clearFlash();
+    ui.guides = [];
+    L.clearFocusText(state);
+    renderAll();
+  });
+
+  // 场景标签、步骤与重播
+  $('scenarioTabs').addEventListener('click', function (e) {
+    const btn = e.target.closest('[data-scenario]');
+    if (!btn) return;
+    selectScenario(btn.dataset.scenario);
+  });
+  $('walkSteps').addEventListener('click', function (e) {
+    const replay = e.target.closest('[data-action="replay-scenario"]');
+    if (replay) {
+      selectScenario(currentScenario().id);
+      return;
+    }
+    const stepBtn = e.target.closest('[data-step]');
+    if (!stepBtn) return;
+    runScenarioStep(Number(stepBtn.dataset.step));
+  });
+
+  // 画布指针事件
+  canvas.addEventListener('pointerdown', function (e) {
+    if (e.button !== undefined && e.button !== 0) return;
+    const wp = eventWorldPos(e);
+    if (ui.stageMode === 'arrange') {
+      const hit = hitOnlineDevice(wp.x, wp.y);
+      if (!hit) return;
+      e.preventDefault();
+      if (canvas.setPointerCapture) {
+        try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      }
+      ui.drag = {
+        pointerId: e.pointerId,
+        deviceId: hit.device.id,
+        offsetX: wp.x - hit.device.x,
+        offsetY: wp.y - hit.device.y,
+        moved: false,
+        lastResult: null,
+        guides: []
+      };
+      ui.guides = [];
+      canvas.classList.add('is-dragging');
+      canvas.classList.remove('can-grab');
+      state.lastActionSummary = '正在拖动「' + hit.device.name + '」的本机屏组…';
+      renderPanel();
+      return;
+    }
+
+    // 体验跨屏与焦点 模式
+    e.preventDefault();
+    if (canvas.focus) canvas.focus();
+    if (!ui.insideStage) {
+      ui.insideStage = true;
+      L.placePointerOnScreen(state, wp.x, wp.y);
+    } else {
+      moveVirtualPointerTo(wp.x, wp.y);
+    }
+    const clickRes = L.clickPointer(state);
+    ui.ripples.push({
+      x: state.cursorX, y: state.cursorY, start: nowMs(),
+      rgb: clickRes.focusChanged ? '34,211,238' : '251,191,36'
+    });
+    renderAll();
+  });
+
+  canvas.addEventListener('pointermove', function (e) {
+    const wp = eventWorldPos(e);
+    if (ui.stageMode === 'arrange') {
+      if (ui.drag && e.pointerId === ui.drag.pointerId) {
+        e.preventDefault();
+        const device = state.devices.find(function (d) { return d.id === ui.drag.deviceId; });
+        if (!device) return;
+        const bounds = L.getDeviceBounds(device);
+        const relLeft = bounds.x - device.x;
+        const relTop = bounds.y - device.y;
+        const relRight = bounds.x + bounds.w - device.x;
+        const relBottom = bounds.y + bounds.h - device.y;
+        let tx = wp.x - ui.drag.offsetX;
+        let ty = wp.y - ui.drag.offsetY;
+        const margin = 8;
+        const minX = WORLD_VIEW.x + margin - relLeft;
+        const maxX = WORLD_VIEW.x + WORLD_VIEW.w - margin - relRight;
+        const minY = WORLD_VIEW.y + margin - relTop;
+        const maxY = WORLD_VIEW.y + WORLD_VIEW.h - margin - relBottom;
+        if (minX <= maxX) tx = clamp(tx, minX, maxX);
+        if (minY <= maxY) ty = clamp(ty, minY, maxY);
+        const res = L.snapAndResolveOverlap(device, { x: tx, y: ty }, state.devices, 18);
+        const moved = Math.abs(res.x - device.x) > 1e-9 || Math.abs(res.y - device.y) > 1e-9;
+        if (moved) {
+          device.x = res.x;
+          device.y = res.y;
+          if (!device.layoutAnchors) device.layoutAnchors = {};
+          device.layoutAnchors[L.getComboKey(device)] = { x: device.x, y: device.y };
+        }
+        ui.drag.moved = ui.drag.moved || moved;
+        ui.drag.lastResult = res;
+        ui.drag.guides = res.guides || [];
+        if (res.overlapAttempted) {
+          ui.overlapFlash = { deviceId: device.id, until: nowMs() + 260 };
+          state.lastActionSummary = '禁止重叠：拖动「' + device.name + '」与相邻本机屏组重叠，已被推开到最近的不重叠位置。';
+        } else if (res.detached) {
+          state.lastActionSummary = '「' + device.name + '」已拖开悬空：当前 0 条共享边。';
+        } else if (res.snapped) {
+          state.lastActionSummary = '「' + device.name + '」磁吸贴边中：形成 ' + res.sharedEdgeCount + ' 条共享边。';
+        } else {
+          state.lastActionSummary = '正在移动「' + device.name + '」的本机屏组…';
+        }
+        renderPanel();
+        return;
+      }
+      const hit = hitOnlineDevice(wp.x, wp.y);
+      canvas.classList.toggle('can-grab', !!hit);
+      return;
+    }
+
+    // 体验跨屏与焦点 模式：虚拟鼠标跟随鼠标位置，按共享边规则跨屏
+    if (ui.stageMode === 'experience') {
+      e.preventDefault();
+      if (!ui.insideStage) {
+        ui.insideStage = true;
+        const placed = L.placePointerOnScreen(state, wp.x, wp.y);
+        if (!placed.moved) return;
+        renderPanel();
+        return;
+      }
+      const r = moveVirtualPointerTo(wp.x, wp.y);
+      if (r.needPanel) renderPanel();
+    }
+  });
+
+  canvas.addEventListener('pointerup', finishDrag);
+  canvas.addEventListener('pointercancel', finishDrag);
+  canvas.addEventListener('pointerleave', function () {
+    if (ui.drag) return;
+    ui.insideStage = false;
+  });
+
+  canvas.addEventListener('wheel', function (e) {
+    e.preventDefault();
+    if (ui.stageMode !== 'experience') return;
+    if (e.deltaY === 0) return;
+    const amount = Math.max(1, Math.min(3, Math.round(Math.abs(e.deltaY) / 80) || 1));
+    const deltaLines = e.deltaY > 0 ? amount : -amount;
+    const metrics = getScreenTextMetrics(state.pointerScreenId);
+    L.scrollPointerScreen(state, deltaLines, metrics.maxScroll);
+    ui.guides = [];
+    renderPanel();
+  }, { passive: false });
+
+  window.addEventListener('keydown', function (e) {
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+
+    // 底层逃生热键：Ctrl+Alt+Backspace
+    if (e.ctrlKey && e.altKey && (e.code === 'Backspace' || e.key === 'Backspace')) {
+      e.preventDefault();
+      clearFlash();
+      ui.guides = [];
+      ui.overlapFlash = null;
+      ui.seamsHighlightUntil = 0;
+      L.emergencyEscape(state);
+      ui.ripples.push({ x: state.cursorX, y: state.cursorY, start: nowMs(), rgb: '52,211,153' });
+      renderAll();
+      return;
+    }
+
+    // 快捷键直切：Alt+1 / Alt+2 / Alt+3
+    if (e.altKey && !e.ctrlKey && !e.metaKey && (e.key === '1' || e.key === '2' || e.key === '3')) {
+      e.preventDefault();
+      clearFlash();
+      ui.guides = [];
+      const r = L.shortcutFocus(state, Number(e.key) - 1);
+      if (r.ok && r.movedCursor) {
+        ui.ripples.push({ x: state.cursorX, y: state.cursorY, start: nowMs(), rgb: '34,211,238' });
+      }
+      renderAll();
+      return;
+    }
+
+    if (ui.stageMode !== 'experience') return;
+    if (e.ctrlKey || e.metaKey) return;
+    if (e.altKey) return;
+
+    if (e.key === 'Alt') {
+      L.pressHeldKey(state, 'Alt');
+      renderPanel();
+      return;
+    }
+
+    L.pressHeldKey(state, e.key);
+    if (e.key === 'Backspace') {
+      e.preventDefault();
+      L.backspaceFocus(state);
+      autoScrollFocus();
+      renderPanel();
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      L.typeText(state, '\n');
+      autoScrollFocus();
+      renderPanel();
+      return;
+    }
+    if (e.key.length === 1) {
+      e.preventDefault();
+      L.typeText(state, e.key);
+      autoScrollFocus();
+      renderPanel();
+      return;
+    }
+    renderPanel();
+  });
+
+  window.addEventListener('keyup', function (e) {
+    if (!state.heldKeys || !state.heldKeys.length) return;
+    L.releaseHeldKey(state, e.key);
+    if (ui.stageMode === 'experience') renderPanel();
+  });
+
+  window.addEventListener('blur', function () {
+    if (state.heldKeys && state.heldKeys.length) {
+      L.releaseAllHeldKeys(state);
+      renderPanel();
+    }
+  });
+
+  /* ============================================================
+     初始化
+     ============================================================ */
+  const onlineGroup = $('onlineGroup');
+  onlineGroup.innerHTML = '<span class="ctrl-label">切换设备离线/在线</span>' +
+    L.DEVICE_SPECS.map(function (spec) {
+      return '<button class="btn" type="button" data-action="toggle-online" data-device="' + spec.id + '"><span class="dot"></span>' + esc(spec.name) + ' · 在线</button>';
+    }).join('');
+
+  const shortcutGroup = $('shortcutGroup');
+  shortcutGroup.innerHTML = '<span class="ctrl-label">快捷键直切</span>' +
+    L.SHORTCUT_ORDER.map(function (id, idx) {
+      const spec = L.DEVICE_SPECS.find(function (s) { return s.id === id; });
+      return '<button class="btn" type="button" data-action="shortcut" data-device="' + id + '" title="Alt+' + (idx + 1) + ' 直切焦点屏幕到 ' + esc(spec.name) + '"><kbd>Alt+' + (idx + 1) + '</kbd><span>' + esc(spec.name) + '</span></button>';
+    }).join('');
+
+  if (window.ResizeObserver) {
+    const ro = new ResizeObserver(function () { resizeCanvas(); });
+    ro.observe(stageWrap);
+  }
+  window.addEventListener('resize', resizeCanvas);
+
+  resizeCanvas();
+  selectScenario('s1');
+  drawStage(performance.now());
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
