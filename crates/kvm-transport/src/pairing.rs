@@ -203,6 +203,44 @@ pub async fn pair_with_peer(
     .map_err(|_| TransportError::Timeout)?
 }
 
+/// Complete responder-side pairing on a pairing connection accepted from the
+/// shared single listening port (ALPN `edgekvm-pair/1`).
+#[allow(clippy::too_many_arguments)]
+pub async fn pair_as_responder(
+    conn: PairingConnection,
+    local_id: DeviceId,
+    guard: &Arc<Mutex<PairingGuard>>,
+    allow_discovery_and_pairing: &Arc<AtomicBool>,
+    info: &LocalPairingInfo,
+    config: &PairingConfig,
+    trust: &SharedTrustStore,
+    prompt: PairingPrompt,
+) -> Result<PairingOutcome, TransportError> {
+    let peer_addr = conn.peer_addr()?;
+    if !allow_discovery_and_pairing.load(Ordering::SeqCst) {
+        drop(conn);
+        return Err(TransportError::PairingDisabled);
+    }
+    let session_id = match guard.lock().await.try_begin(peer_addr.ip()) {
+        Ok(id) => id,
+        Err(err) => {
+            drop(conn);
+            return Err(err);
+        }
+    };
+    let result = timeout(
+        config.session_ttl,
+        run_pairing(conn, local_id, info, trust, prompt, session_id, PairingRole::Responder),
+    )
+    .await;
+    let outcome = match result {
+        Ok(inner) => inner,
+        Err(_) => Err(TransportError::Timeout),
+    };
+    guard.lock().await.finish(session_id, outcome.is_ok());
+    outcome
+}
+
 async fn run_pairing(
     mut conn: PairingConnection,
     local_id: DeviceId,

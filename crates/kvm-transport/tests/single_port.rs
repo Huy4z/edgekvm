@@ -1,0 +1,110 @@
+//! Single listening port: ALPN pairing isolation and business role-prefix dispatch.
+
+mod support;
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+use kvm_event::InputEvent;
+use kvm_proto::{ChannelRole, Frame};
+use kvm_transport::{
+    Identity, PairingConfig, PairingGuard, PeerEvent, PeerLink, PeerLinkConfig, PeerPool, TcpTlsBackend,
+    TransportBackend, TransportContext, TrustedSet, pair_as_responder, pair_with_peer,
+};
+use support::pool::{identity_less_than, raw_dial, test_config};
+use tokio::sync::Mutex;
+use tokio::time::timeout;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_port_dispatches_pairing_and_business_roles_without_mixing() {
+    let identity_b = Identity::generate().unwrap();
+    let b_id = support::device_id(&identity_b);
+    let pool = Arc::new(PeerPool::bind(identity_b, "127.0.0.1:0", test_config()).await.unwrap());
+    let addr = pool.local_addr();
+
+    // Smaller device id: its raw inbound stream is the canonical initiator at B.
+    let identity_a = Arc::new(identity_less_than(b_id));
+    let a_id = identity_a.fingerprint.device_id();
+
+    // Strict business ALPN rejects an unknown certificate on the same port used for pairing.
+    let identity_c = Identity::generate().unwrap();
+    let untrusted_ctx = TransportContext {
+        identity: Arc::new(identity_c),
+        trusted: TrustedSet::from_device_ids([b_id]),
+        handshake_timeout: Duration::from_millis(800),
+    };
+    assert!(TcpTlsBackend::new().dial_fast(addr, untrusted_ctx).await.is_err());
+    assert!(pool.connected_peers().is_empty());
+
+    // Pairing ALPN routes to the pairing handler queue, never to fast/slow channels.
+    let trust_a = support::trust_store("single-port-a");
+    let trust_b = support::trust_store("single-port-b");
+    let config = PairingConfig { session_ttl: Duration::from_secs(3), ..Default::default() };
+    let guard = Arc::new(Mutex::new(PairingGuard::new(&config)));
+    let allow = Arc::new(AtomicBool::new(true));
+    let info_a = support::pairing_info("device-a", 24800);
+    let info_b = support::pairing_info("device-b", addr.port());
+
+    let responder = {
+        let pool = pool.clone();
+        let guard = guard.clone();
+        let allow = allow.clone();
+        let info_b = info_b.clone();
+        let config = config.clone();
+        let trust_b = trust_b.clone();
+        tokio::spawn(async move {
+            let conn = timeout(Duration::from_secs(2), pool.next_pairing())
+                .await
+                .expect("pairing connection should be routed")
+                .expect("pairing queue closed");
+            pair_as_responder(
+                conn,
+                pool.local_id(),
+                &guard,
+                &allow,
+                &info_b,
+                &config,
+                &trust_b,
+                support::fixed_prompt(true),
+            )
+            .await
+        })
+    };
+    let client = {
+        let identity_a = identity_a.clone();
+        let trust_a = trust_a.clone();
+        let config = config.clone();
+        tokio::spawn(async move {
+            pair_with_peer(addr, &identity_a, &info_a, &config, &trust_a, support::fixed_prompt(true)).await
+        })
+    };
+    let responder_out = timeout(Duration::from_secs(3), responder).await.unwrap().unwrap().unwrap();
+    let client_out = timeout(Duration::from_secs(3), client).await.unwrap().unwrap().unwrap();
+    assert_eq!(responder_out.peer_device_id, a_id);
+    assert_eq!(client_out.peer_device_id, b_id);
+    assert_eq!(responder_out.code, client_out.code);
+    assert!(trust_b.read().unwrap().is_trusted(a_id));
+    assert!(trust_a.read().unwrap().is_trusted(b_id));
+    assert!(pool.connected_peers().is_empty(), "pairing must not create a business link");
+    assert!(pool.try_next_event().is_none(), "pairing must not emit business events");
+
+    // After trust sync, a strict business fast stream works on the same port.
+    pool.sync_trust_store(&trust_b).unwrap();
+    let fast_stream = raw_dial(identity_a.clone(), [b_id], addr, ChannelRole::FastControl).await;
+    let fast_link = PeerLink::spawn(fast_stream, a_id, addr, PeerLinkConfig::default());
+    let frame = Frame::Input { seq: 1, ts_us: 2, event: InputEvent::Key { code: 30, pressed: true } };
+    fast_link.try_send(frame.clone()).unwrap();
+
+    let event = timeout(Duration::from_secs(2), pool.next_event()).await.unwrap().unwrap();
+    match event {
+        PeerEvent::Connected { device_id, initiated_by_local, .. } => {
+            assert_eq!(device_id, a_id);
+            assert!(!initiated_by_local);
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+    let (from, got) = timeout(Duration::from_secs(2), pool.recv_frame()).await.unwrap().unwrap();
+    assert_eq!(from, a_id);
+    assert_eq!(got, frame);
+}
