@@ -375,6 +375,9 @@ dependencies = [
  "kvm-event",
  "kvm-layout",
  "kvm-proto",
+ "serde",
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]
