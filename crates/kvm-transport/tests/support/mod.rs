@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod pool;
+
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::PathBuf;
