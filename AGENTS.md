@@ -31,3 +31,17 @@
 - **先纯逻辑闭环，再碰 OS 底层**：核心状态机、协议编解码、防卡键守卫必须脱离真实键鼠设备即可通过自动化单元测试。
 - **小步验证**：每落地一个模块就给出可运行的验证命令（`cargo test` / demo CLI / 压测脚本），用实测结果说话，不口头宣称“应该没问题”。
 - **克制范围**：一期优先打透 **Linux ↔ Linux** 双向键鼠共享（Daemon + CLI、mTLS 指纹鉴权、防卡键/断线恢复、TCP+TLS → QUIC 双通道对比）；二期按需补 Wayland 原生屏幕边缘切换（`xdg-desktop-portal` + `libei`）与 Windows 后端（交叉编译 + KVM VM 验证）；不做 GUI、不做 macOS、不做文件拖拽。
+
+## Agent skills
+
+### Issue tracker
+
+Issues and specs are tracked in GitHub Issues (`Huy4z/edgekvm`) via the `gh` CLI. See `docs/agents/issue-tracker.md`.
+
+### Triage labels
+
+Default five triage labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
