@@ -59,9 +59,15 @@ enum Command {
         /// 本机控制接口回环监听地址（仅允许 127.0.0.1 或 [::1]）
         #[arg(long, default_value = DEFAULT_CONTROL_BIND)]
         control_bind: String,
-        /// 设备显示名（默认取主机名）
+        /// 设备显示名（默认取系统名称）
         #[arg(long)]
         name: Option<String>,
+        /// 启动后自动用本机默认浏览器打开控制界面（默认开启）
+        #[arg(long, conflicts_with = "no_open_ui")]
+        open_ui: bool,
+        /// 不自动打开浏览器（无头环境或测试时使用）
+        #[arg(long)]
+        no_open_ui: bool,
     },
     /// 本机回环 mTLS TCP 往返时延基准测试（无需硬件权限）
     Bench {
@@ -279,7 +285,7 @@ async fn cmd_connect(config_dir: &Path, addr: &str, args: SessionArgs) -> Result
     Ok(())
 }
 
-async fn cmd_run(config_dir: &Path, bind: &str, control_bind: &str, name: Option<String>) -> Result<()> {
+async fn cmd_run(config_dir: &Path, bind: &str, control_bind: &str, name: Option<String>, open_ui: bool) -> Result<()> {
     let display_name = name
         .filter(|s| !s.trim().is_empty())
         .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()))
@@ -303,12 +309,16 @@ async fn cmd_run(config_dir: &Path, bind: &str, control_bind: &str, name: Option
         }
     };
     let mut shutdown = spawn_shutdown_signal();
+    let control_url = control.control_url();
     info!(
         listen_addr = %handle.listen_addr(),
         control_listen = %control.local_addr(),
-        control_url = %control.control_url(),
+        control_url = %control_url,
         "EdgeKVM daemon running; local control UI ready; press Ctrl+C to stop"
     );
+    if open_ui {
+        kvm_daemon::browser::open_control_url(&control_url);
+    }
     let _ = shutdown.changed().await;
     let _ = handle.shutdown().await;
     control.shutdown().await;
@@ -390,7 +400,10 @@ async fn main() -> Result<()> {
         Command::Check => cmd_check(),
         Command::Listen { bind, common } => cmd_listen(&config_dir, &bind, common).await,
         Command::Connect { addr, common } => cmd_connect(&config_dir, &addr, common).await,
-        Command::Run { bind, control_bind, name } => cmd_run(&config_dir, &bind, &control_bind, name).await,
+        Command::Run { bind, control_bind, name, open_ui, no_open_ui } => {
+            let should_open_ui = open_ui || !no_open_ui;
+            cmd_run(&config_dir, &bind, &control_bind, name, should_open_ui).await
+        }
         Command::Bench { count } => cmd_bench(count).await,
     }
 }

@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EdgeKVM 控制界面</title>
+<link rel="stylesheet" href="/styles.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span><span></span></span>
+      <div class="brand-text">
+        <h1>EdgeKVM · 控制界面</h1>
+        <p>本机后台引擎内嵌 · 仅绑定本机回环地址</p>
+      </div>
+    </div>
+    <div class="top-status" aria-label="实时状态">
+      <span class="chip" id="sseChip"><span class="dot dot-gray" id="sseDot"></span><span id="sseText">未连接</span></span>
+      <span class="chip"><span class="dot dot-green"></span><span id="onlineChip">0 台设备在线</span></span>
+      <span class="chip"><span class="dot dot-green"></span><span id="edgeChip">0 条共享边</span></span>
+      <span class="chip"><span class="dot dot-blue"></span><span id="focusChip">焦点屏幕：--</span></span>
+      <span class="chip"><span class="dot dot-amber"></span><span id="pointerChip">鼠标所在屏：--</span></span>
+      <span class="chip chip-amber hidden" id="lockChip"><span class="dot dot-amber"></span>焦点锁定</span>
+      <span class="chip chip-red hidden" id="pauseChip"><span class="dot dot-red"></span>已暂停本机共享</span>
+    </div>
+  </header>
+
+  <section class="token-gate hidden" id="tokenGate" aria-label="控制口令">
+    <h2>输入控制口令</h2>
+    <p>启动日志中的控制界面地址带有一次性口令；也可以在此粘贴口令以连接本机后台引擎。</p>
+    <form id="tokenForm" class="inline-form">
+      <input id="tokenInput" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 64 位控制口令" aria-label="控制口令">
+      <button type="submit" class="btn btn-primary">连接控制界面</button>
+    </form>
+    <p class="form-error hidden" id="tokenError"></p>
+  </section>
+
+  <div class="banner-stack" id="bannerStack">
+    <section class="banner banner-amber hidden" id="firewallBanner" role="alert">
+      <strong>防火墙自检提示</strong>
+      <span id="firewallText">本机防火墙可能阻止发现，请放行专用网络上的 EdgeKVM 端口</span>
+      <span class="banner-sub" id="firewallGuidance"></span>
+      <button type="button" class="btn btn-small" id="firewallDismiss">知道了</button>
+    </section>
+    <section class="banner banner-amber hidden" id="conflictBanner" role="status">
+      <strong>全局排布冲突提示</strong>
+      <span id="conflictText"></span>
+      <button type="button" class="btn btn-small" id="conflictDismiss">忽略</button>
+    </section>
+    <section class="banner banner-amber hidden" id="approvalBanner" role="alert">
+      <strong>待审批的新设备</strong>
+      <span>「允许群内其他设备引入新设备」已关闭，以下新设备需要本机同意：</span>
+      <div class="approval-list" id="approvalList"></div>
+    </section>
+    <section class="banner banner-red hidden" id="globalNotice" role="alert">
+      <span id="globalNoticeText"></span>
+      <button type="button" class="btn btn-small" id="globalNoticeDismiss">关闭</button>
+    </section>
+  </div>
+
+  <main class="workspace">
+    <section class="stage-col">
+      <div class="controls" id="routingControls" aria-label="焦点与路由控制">
+        <div class="control-group">
+          <span class="control-label">焦点模式</span>
+          <div class="segmented" role="group" aria-label="焦点模式">
+            <button type="button" class="btn btn-mode" id="modeClick" data-focus-mode="Click" aria-pressed="true">点击切换焦点屏幕</button>
+            <button type="button" class="btn btn-mode" id="modeFollow" data-focus-mode="Follow" aria-pressed="false">跟随鼠标所在屏</button>
+          </div>
+        </div>
+        <span class="control-sep"></span>
+        <div class="control-group">
+          <button type="button" class="btn" id="toggleFocusLock" aria-pressed="false">焦点锁定：关</button>
+          <button type="button" class="btn" id="toggleEdgeBuffer" aria-pressed="false">边缘缓冲：关</button>
+          <button type="button" class="btn" id="toggleShortcutMove" aria-pressed="true">快捷键切焦移动鼠标：开</button>
+        </div>
+      </div>
+      <div class="stage-wrap" id="stageWrap">
+        <canvas id="stageCanvas" aria-label="全局排布与本机屏组拖拽画布">当前浏览器不支持 Canvas。</canvas>
+        <div class="stage-hud">
+          <span class="hud-pill" id="hudMode">全局排布：按住任意在线设备的本机屏组整体拖动，松手后由后台引擎磁吸贴边并防止重叠</span>
+          <span class="hud-legend">
+            <span><i class="swatch swatch-green"></i>共享边</span>
+            <span><i class="swatch swatch-blue"></i>焦点屏幕</span>
+            <span><i class="swatch swatch-amber"></i>鼠标所在屏</span>
+            <span><i class="swatch swatch-seam"></i>内接缝（不生成共享边）</span>
+          </span>
+        </div>
+      </div>
+      <div class="stage-foot">
+        <span id="actionStatus" class="status-line" role="status">等待后台引擎状态…</span>
+        <span class="foot-meta" id="layoutMeta">全局排布版本 --</span>
+      </div>
+    </section>
+
+    <aside class="side-panel" aria-label="控制面板">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>信任设备群</h2>
+          <button type="button" class="btn btn-small btn-danger" id="leaveGroup">退出信任设备群</button>
+        </div>
+        <ul class="device-list" id="deviceList"></ul>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>添加设备</h2>
+        </div>
+        <div class="panel-body">
+          <div class="row">
+            <button type="button" class="btn" id="scanButton">扫描附近设备</button>
+            <span class="hint" id="scanHint">仅列出局域网内真实可达的待配对设备</span>
+          </div>
+          <ul class="scan-list" id="scanList"></ul>
+          <form id="manualPairForm" class="inline-form">
+            <input id="manualTarget" type="text" autocomplete="off" spellcheck="false" placeholder="局域网地址：IP、IP:端口 或 .local 名称" aria-label="对方局域网地址">
+            <button type="submit" class="btn btn-primary">添加设备</button>
+          </form>
+          <p class="hint" id="pairingHint"></p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>本机功能开关</h2>
+        </div>
+        <div class="panel-body switch-grid" id="switchGrid">
+          <label class="switch-row"><input type="checkbox" id="swAllowDiscovery"><span>允许新设备发现与配对</span></label>
+          <label class="switch-row"><input type="checkbox" id="swPauseSharing"><span>暂停本机共享</span></label>
+          <label class="switch-row"><input type="checkbox" id="swAllowIncoming"><span>允许接收键鼠控制</span></label>
+          <label class="switch-row"><input type="checkbox" id="swAllowClipboard"><span>允许同步文本剪贴板</span></label>
+          <label class="switch-row"><input type="checkbox" id="swAllowIntroduced"><span>允许群内其他设备引入新设备</span></label>
+        </div>
+        <p class="hint panel-note">每台设备的权限由本机开关独立决定，不依赖中心角色；改动立即对全群生效。</p>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>当前路由状态</h2>
+        </div>
+        <dl class="routing-list" id="routingList"></dl>
+      </section>
+    </aside>
+  </main>
+
+  <footer class="footer">
+    <span>控制界面由本机后台引擎直接内嵌提供，不直接接触键鼠底层。</span>
+  </footer>
+</div>
+
+<div class="modal-backdrop hidden" id="pairingModal" role="dialog" aria-modal="true" aria-labelledby="pairingTitle" aria-describedby="pairingDesc">
+  <div class="modal" id="pairingDialog">
+    <header class="modal-head">
+      <h2 id="pairingTitle">核对 6 位配对码</h2>
+      <span class="badge badge-amber">配对码确认</span>
+    </header>
+    <div class="modal-body">
+      <p id="pairingDesc">请与对方设备屏幕上的 6 位配对码逐位核对，确认一致后再决定是否加入信任设备群。</p>
+      <dl class="pairing-meta">
+        <div><dt>对方设备</dt><dd id="pairingPeer">--</dd></div>
+        <div><dt>发起方向</dt><dd id="pairingRole">--</dd></div>
+      </dl>
+      <div class="pairing-code" id="pairingCode" aria-label="6 位配对码">000 000</div>
+      <p class="pairing-safety">为防止误触，默认焦点位于「拒绝」；按回车不会确认配对。</p>
+      <p class="hint" id="pairingQueueHint"></p>
+    </div>
+    <footer class="modal-actions">
+      <button type="button" class="btn btn-danger" id="pairingReject">拒绝</button>
+      <button type="button" class="btn btn-primary" id="pairingAccept">确认配对</button>
+    </footer>
+  </div>
+</div>
+</body>
+</html>

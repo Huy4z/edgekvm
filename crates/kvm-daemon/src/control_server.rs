@@ -14,31 +14,11 @@ use crate::control_auth::{AuthError, AuthRequest, ControlAuth, ControlError, gen
 use crate::control_routes::{ControlRouter, DispatchResult};
 use crate::daemon_handle::DaemonHandle;
 use crate::daemon_state::{DaemonEvent, DaemonSnapshot};
+use crate::ui_assets::{ControlUiAssets, STATIC_CONTENT_SECURITY_POLICY};
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// 内嵌控制界面静态资源钩子（#19 将替换为完整静态网页）。
-#[derive(Debug, Clone)]
-pub struct ControlUiAssets {
-    pub index_html: String,
-    pub app_js: Option<String>,
-    pub style_css: Option<String>,
-}
-
-impl Default for ControlUiAssets {
-    fn default() -> Self {
-        Self {
-            index_html: "<!doctype html><html><head><meta charset=\"utf-8\"><title>EdgeKVM</title></head>\
-<body><main><h1>EdgeKVM 控制界面占位页</h1>\
-<p>本机控制接口已就绪。请使用启动日志中的带口令地址打开页面。</p></main></body></html>"
-                .to_string(),
-            app_js: None,
-            style_css: None,
-        }
-    }
-}
 
 /// 运行在真实回环 TCP 上的本机控制接口服务器。
 pub struct ControlServer {
@@ -286,22 +266,10 @@ async fn handle_connection(
         return;
     }
 
-    if request.path == "/" || request.path == "/index.html" {
-        write_static_html(&mut stream, &assets.index_html).await;
-        return;
-    }
-    if request.path == "/app.js" {
-        match &assets.app_js {
-            Some(js) => write_static_asset(&mut stream, "text/javascript; charset=utf-8", js).await,
-            None => write_json_error(&mut stream, 404, "not_found", "no control UI script embedded").await,
-        }
-        return;
-    }
-    if request.path == "/style.css" {
-        match &assets.style_css {
-            Some(css) => write_static_asset(&mut stream, "text/css; charset=utf-8", css).await,
-            None => write_json_error(&mut stream, 404, "not_found", "no control UI stylesheet embedded").await,
-        }
+    if request.method == "GET"
+        && let Some((content_type, content)) = assets.asset_for_path(&request.path)
+    {
+        write_static_asset(&mut stream, content_type, content).await;
         return;
     }
 
@@ -319,6 +287,10 @@ async fn handle_connection(
             write_json_response(&mut stream, err.status_code(), &auth_error_json(err)).await;
             return;
         }
+    } else {
+        let message = format!("no control route for {} {}", request.method, request.path);
+        write_json_error(&mut stream, 404, "not_found", &message).await;
+        return;
     }
 
     let result = router.dispatch(&request.method, &request.path, &request.body).await;
@@ -330,14 +302,11 @@ async fn handle_connection(
     }
 }
 
-async fn write_static_html(stream: &mut TcpStream, html: &str) {
-    write_static_asset(stream, "text/html; charset=utf-8", html).await;
-}
-
 async fn write_static_asset(stream: &mut TcpStream, content_type: &str, content: &str) {
     let head = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\
-         Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+         Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\
+         Content-Security-Policy: {STATIC_CONTENT_SECURITY_POLICY}\r\nConnection: close\r\n\r\n",
         content.len()
     );
     let _ = stream.write_all(head.as_bytes()).await;
