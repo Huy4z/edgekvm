@@ -11,6 +11,7 @@ license = "MIT"
 kvm-event = { path = "crates/kvm-event" }
 kvm-layout = { path = "crates/kvm-layout" }
 kvm-proto = { path = "crates/kvm-proto" }
+kvm-core = { path = "crates/kvm-core" }
 kvm-transport = { path = "crates/kvm-transport" }
 kvm-platform = { path = "crates/kvm-platform" }
 

@@ -7,7 +7,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use kvm_daemon::backends::{CaptureBackend, InjectorBackend};
 use kvm_daemon::runtime::{SessionOutcome, run_session};
+use kvm_daemon::{DaemonConfig, EdgeKvmDaemon, PlatformBundle};
 use kvm_event::keycode::Hotkey;
+use kvm_platform::{NullCapture, NullClipboard, NullDisplayGroup, NullInjector};
 use kvm_proto::Frame;
 use kvm_transport::{Fingerprint, Identity, TcpListener, TlsSetup, connect};
 use tokio::sync::watch;
@@ -47,6 +49,15 @@ enum Command {
         addr: String,
         #[command(flatten)]
         common: SessionArgs,
+    },
+    /// 启动多设备信任设备群后台引擎（支持发现、6 位配对码、全局排布与剪贴板同步）
+    Run {
+        /// 监听地址（默认 0.0.0.0:24800）
+        #[arg(long, default_value = DEFAULT_BIND)]
+        bind: String,
+        /// 设备显示名（默认取主机名）
+        #[arg(long)]
+        name: Option<String>,
     },
     /// 本机回环 mTLS TCP 往返时延基准测试（无需硬件权限）
     Bench {
@@ -264,6 +275,29 @@ async fn cmd_connect(config_dir: &Path, addr: &str, args: SessionArgs) -> Result
     Ok(())
 }
 
+async fn cmd_run(config_dir: &Path, bind: &str, name: Option<String>) -> Result<()> {
+    let display_name = name
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "EdgeKVM-Device".to_string());
+    let mut cfg = DaemonConfig::new(config_dir, display_name);
+    cfg.bind_addr = bind.to_string();
+
+    let platform = PlatformBundle {
+        display: NullDisplayGroup,
+        capture: NullCapture,
+        injector: NullInjector,
+        clipboard: NullClipboard,
+    };
+    let (handle, task) = EdgeKvmDaemon::start_udp(cfg, platform).await?;
+    let mut shutdown = spawn_shutdown_signal();
+    info!(listen_addr = %handle.listen_addr(), "EdgeKVM daemon running; press Ctrl+C to stop");
+    let _ = shutdown.changed().await;
+    let _ = handle.shutdown().await;
+    task.await??;
+    Ok(())
+}
+
 async fn cmd_bench(count: usize) -> Result<()> {
     if count == 0 {
         bail!("--count must be >= 1");
@@ -338,6 +372,7 @@ async fn main() -> Result<()> {
         Command::Check => cmd_check(),
         Command::Listen { bind, common } => cmd_listen(&config_dir, &bind, common).await,
         Command::Connect { addr, common } => cmd_connect(&config_dir, &addr, common).await,
+        Command::Run { bind, name } => cmd_run(&config_dir, &bind, name).await,
         Command::Bench { count } => cmd_bench(count).await,
     }
 }

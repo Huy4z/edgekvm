@@ -185,6 +185,15 @@ impl Workspace {
         self.anchors_for(device_id).and_then(|anchors| anchors.get(combo_signature).copied())
     }
 
+    pub fn set_anchor(&mut self, device_id: &DeviceId, combo_signature: String, xy: (i32, i32)) -> bool {
+        if let Some(slot) = self.slots.iter_mut().find(|s| &s.group.device_id == device_id) {
+            slot.anchors.insert(combo_signature, xy);
+            true
+        } else {
+            false
+        }
+    }
+
     /// 按给定世界原点把设备加入工作区；与现有任何设备（含离线占位）重叠则拒绝。
     pub fn add_device(&mut self, group: DisplayGroup, x: i32, y: i32) -> Result<(), LayoutError> {
         let device_id = group.device_id;

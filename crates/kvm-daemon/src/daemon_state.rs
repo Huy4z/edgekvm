@@ -1,0 +1,315 @@
+//! 后台引擎对外暴露的状态快照、实时事件与共享边屏障转换（供控制接口与测试使用）。
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+
+use kvm_core::{FocusMode, LayoutConflictNotice, LocalSwitches, PeerGroupEngine};
+use kvm_layout::{Axis, SharedEdge, Workspace};
+use kvm_platform::BarrierSegment;
+use kvm_proto::{
+    ClipboardRejectReason, ControlChannel, DeviceId, EdgeSide, RevokeReason, ScreenId, WireDisplayGroup,
+    WireGroupPlacement, WireMember,
+};
+use kvm_transport::{PairingRole, PeerPool, SharedTrustStore};
+use serde::{Deserialize, Serialize};
+
+use crate::config::device_id_to_hex;
+
+/// 配对角色方向（可序列化给本机控制界面）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PairingDirection {
+    Initiator,
+    Responder,
+}
+
+impl From<PairingRole> for PairingDirection {
+    fn from(role: PairingRole) -> Self {
+        match role {
+            PairingRole::Initiator => Self::Initiator,
+            PairingRole::Responder => Self::Responder,
+        }
+    }
+}
+
+/// 挂起中的 6 位配对码会话摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingSessionSummary {
+    pub session_id: u64,
+    pub peer_device_id: DeviceId,
+    pub peer_device_id_hex: String,
+    pub peer_name: String,
+    pub peer_addr: SocketAddr,
+    pub code: String,
+    pub role: PairingDirection,
+}
+
+/// 等待本机人工审批的群内新引入设备摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApprovalSummary {
+    pub device_id: DeviceId,
+    pub device_id_hex: String,
+    pub display_name: String,
+    pub last_addrs: Vec<String>,
+}
+
+impl From<&WireMember> for PendingApprovalSummary {
+    fn from(m: &WireMember) -> Self {
+        Self {
+            device_id: m.device_id,
+            device_id_hex: device_id_to_hex(&m.device_id),
+            display_name: m.display_name.clone(),
+            last_addrs: m.last_addrs.clone(),
+        }
+    }
+}
+
+/// 全局排布并发编辑被更高版本快照覆盖时的温和提示。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutConflictSummary {
+    pub local_rev: u64,
+    pub local_author: DeviceId,
+    pub remote_rev: u64,
+    pub remote_author: DeviceId,
+}
+
+impl From<LayoutConflictNotice> for LayoutConflictSummary {
+    fn from(n: LayoutConflictNotice) -> Self {
+        Self {
+            local_rev: n.local_rev,
+            local_author: n.local_author,
+            remote_rev: n.remote_rev,
+            remote_author: n.remote_author,
+        }
+    }
+}
+
+/// 共享边快照（用于控制界面高亮与端到端断言）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedEdgeSnapshot {
+    pub id: String,
+    pub vertical: bool,
+    pub pos: i32,
+    pub x1: i32,
+    pub y1: i32,
+    pub x2: i32,
+    pub y2: i32,
+    pub length: i32,
+    pub a_device: DeviceId,
+    pub a_screen: ScreenId,
+    pub a_side: EdgeSide,
+    pub b_device: DeviceId,
+    pub b_screen: ScreenId,
+    pub b_side: EdgeSide,
+}
+
+impl From<&SharedEdge> for SharedEdgeSnapshot {
+    fn from(e: &SharedEdge) -> Self {
+        Self {
+            id: e.id.clone(),
+            vertical: e.axis == Axis::Vertical,
+            pos: e.pos,
+            x1: e.x1,
+            y1: e.y1,
+            x2: e.x2,
+            y2: e.y2,
+            length: e.length,
+            a_device: e.a.device_id,
+            a_screen: e.a.screen_id.clone(),
+            a_side: e.a.side,
+            b_device: e.b.device_id,
+            b_screen: e.b.screen_id.clone(),
+            b_side: e.b.side,
+        }
+    }
+}
+
+/// 全局排布快照（包含各设备本机屏组、整体摆位与有效共享边）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSnapshot {
+    pub rev: u64,
+    pub author_id: DeviceId,
+    pub placements: Vec<WireGroupPlacement>,
+    pub groups: Vec<WireDisplayGroup>,
+    pub shared_edges: Vec<SharedEdgeSnapshot>,
+}
+
+/// 单台信任设备群成员的在线状态摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerStatusSnapshot {
+    pub device_id: DeviceId,
+    pub device_id_hex: String,
+    pub display_name: String,
+    pub online: bool,
+    pub revoked: bool,
+    pub last_addrs: Vec<String>,
+    pub connected_addr: Option<SocketAddr>,
+}
+
+/// 当前鼠标所在屏、焦点屏幕与抓取掩码快照。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingSnapshot {
+    pub pointer_device: DeviceId,
+    pub pointer_screen: ScreenId,
+    pub pointer_xy: (i32, i32),
+    pub focused_device: DeviceId,
+    pub focused_screen: ScreenId,
+    pub focus_mode: FocusMode,
+    pub focus_locked: bool,
+    pub edge_buffer: bool,
+    pub edge_buffer_threshold: i32,
+    pub shortcut_move_cursor: bool,
+    pub grab_pointer: bool,
+    pub grab_keyboard: bool,
+    pub incoming_pointer_controller: Option<DeviceId>,
+    pub incoming_keyboard_controller: Option<DeviceId>,
+}
+
+/// 后台引擎完整状态快照（控制界面初始化与实时刷新统一读取此结构）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonSnapshot {
+    pub device_id: DeviceId,
+    pub device_id_hex: String,
+    pub display_name: String,
+    pub listen_addr: SocketAddr,
+    pub peers: Vec<PeerStatusSnapshot>,
+    pub workspace: WorkspaceSnapshot,
+    pub routing: RoutingSnapshot,
+    pub switches: LocalSwitches,
+    pub pending_pairings: Vec<PairingSessionSummary>,
+    pub pending_approvals: Vec<PendingApprovalSummary>,
+    pub recent_layout_conflict: Option<LayoutConflictSummary>,
+    pub clipboard_max_bytes: usize,
+    pub clipboard_pending_offer: bool,
+}
+
+/// 后台引擎向控制界面与测试观察者主动推送的实时事件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DaemonEvent {
+    StateChanged,
+    PeerConnected { device_id: DeviceId, peer_addr: SocketAddr },
+    PeerDisconnected { device_id: DeviceId, reason: String },
+    PairingRequested(PairingSessionSummary),
+    PairingCompleted { peer_device_id: DeviceId, peer_name: String },
+    PairingFailed { session_id: u64, reason: String },
+    PendingPeerApproval(PendingApprovalSummary),
+    LayoutConflict(LayoutConflictSummary),
+    ControlRevoked { peer: DeviceId, channel: ControlChannel, reason: RevokeReason },
+    ClipboardSynced { rev: u64, owner: DeviceId, byte_len: usize },
+    ClipboardSkipped { byte_len: usize, max_bytes: usize },
+    ClipboardRejected { from: DeviceId, rev: u64, reason: ClipboardRejectReason },
+}
+
+pub fn build_workspace_snapshot(ws: &Workspace) -> WorkspaceSnapshot {
+    let mut groups: Vec<WireDisplayGroup> = ws.groups().cloned().map(WireDisplayGroup::from).collect();
+    groups.sort_by_key(|g| g.device_id.0);
+    let shared_edges: Vec<SharedEdgeSnapshot> = ws.shared_edges().iter().map(SharedEdgeSnapshot::from).collect();
+    WorkspaceSnapshot {
+        rev: ws.layout.rev,
+        author_id: ws.layout.author_id,
+        placements: ws.layout.to_wire(),
+        groups,
+        shared_edges,
+    }
+}
+
+pub fn build_daemon_snapshot(
+    engine: &PeerGroupEngine,
+    pool: &PeerPool,
+    trust: &SharedTrustStore,
+    display_name: &str,
+    pending_pairings: Vec<PairingSessionSummary>,
+    recent_layout_conflict: Option<LayoutConflictSummary>,
+) -> DaemonSnapshot {
+    let local_id = engine.local_device();
+    let connected_map: HashMap<DeviceId, SocketAddr> =
+        pool.connected_peers().into_iter().map(|p| (p.device_id, p.peer_addr)).collect();
+    let trust_addrs: HashMap<DeviceId, Vec<String>> = trust
+        .read()
+        .map(|store| {
+            store.peers().map(|p| (p.device_id, p.last_addrs.iter().map(ToString::to_string).collect())).collect()
+        })
+        .unwrap_or_default();
+
+    let mut peers = Vec::new();
+    for member in engine.membership().members() {
+        if member.device_id == local_id {
+            continue;
+        }
+        let connected_addr = connected_map.get(&member.device_id).copied();
+        let mut last_addrs = member.last_addrs.clone();
+        if let Some(stored) = trust_addrs.get(&member.device_id) {
+            for addr in stored {
+                if !last_addrs.contains(addr) {
+                    last_addrs.push(addr.clone());
+                }
+            }
+        }
+        peers.push(PeerStatusSnapshot {
+            device_id: member.device_id,
+            device_id_hex: device_id_to_hex(&member.device_id),
+            display_name: member.display_name,
+            online: connected_addr.is_some() && engine.is_peer_connected(&member.device_id),
+            revoked: member.revoked,
+            last_addrs,
+            connected_addr,
+        });
+    }
+    peers.sort_by_key(|p| p.device_id.0);
+
+    let r = engine.routing();
+    let grab = engine.grab_mask();
+    let routing = RoutingSnapshot {
+        pointer_device: r.pointer_device,
+        pointer_screen: r.pointer_screen.clone(),
+        pointer_xy: r.pointer_xy,
+        focused_device: r.focused_device,
+        focused_screen: r.focused_screen.clone(),
+        focus_mode: r.focus_mode,
+        focus_locked: r.focus_locked,
+        edge_buffer: r.edge_buffer,
+        edge_buffer_threshold: r.edge_buffer_threshold,
+        shortcut_move_cursor: r.shortcut_move_cursor,
+        grab_pointer: grab.pointer,
+        grab_keyboard: grab.keyboard,
+        incoming_pointer_controller: engine.incoming_pointer_lease().map(|(d, _)| d),
+        incoming_keyboard_controller: engine.incoming_keyboard_lease().map(|(d, _)| d),
+    };
+
+    let pending_approvals = engine.membership().pending_approvals().iter().map(PendingApprovalSummary::from).collect();
+
+    DaemonSnapshot {
+        device_id: local_id,
+        device_id_hex: device_id_to_hex(&local_id),
+        display_name: display_name.to_string(),
+        listen_addr: pool.local_addr(),
+        peers,
+        workspace: build_workspace_snapshot(engine.workspace()),
+        routing,
+        switches: engine.switches(),
+        pending_pairings,
+        pending_approvals,
+        recent_layout_conflict,
+        clipboard_max_bytes: engine.clipboard().max_bytes(),
+        clipboard_pending_offer: engine.clipboard().has_pending_remote_offer(),
+    }
+}
+
+/// 计算本机外轮廓上需要向平台层注册的共享边屏障线段（转换为本机屏组局部坐标，绝不包含设备内屏缝）。
+pub fn compute_local_barriers(ws: &Workspace, local_device: &DeviceId) -> Vec<BarrierSegment> {
+    let (ox, oy) = ws.placement_xy(local_device).unwrap_or((0, 0));
+    ws.shared_edges()
+        .into_iter()
+        .filter_map(|edge| {
+            let ep = edge.endpoint_for(local_device)?;
+            Some(BarrierSegment {
+                edge_id: edge.id.clone(),
+                screen_id: ep.screen_id.clone(),
+                side: ep.side,
+                x1: edge.x1 - ox,
+                y1: edge.y1 - oy,
+                x2: edge.x2 - ox,
+                y2: edge.y2 - oy,
+            })
+        })
+        .collect()
+}
