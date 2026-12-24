@@ -96,6 +96,14 @@ impl MembershipState {
         self.members.get(&device_id.0)
     }
 
+    /// 启动时从持久化信任名单预加载成员，不递增版本号以免覆盖群内较新状态。
+    pub fn seed_member(&mut self, member: WireMember) {
+        if member.device_id == self.local_device {
+            return;
+        }
+        self.members.insert(member.device_id.0, member);
+    }
+
     /// 构造当前的 `MembershipSync` 广播帧。
     pub fn sync_frame(&self) -> Frame {
         Frame::MembershipSync { rev: self.rev, author_id: self.author_id, members: self.members() }

@@ -269,10 +269,11 @@ async fn run_pairing(
         }
         _ => return Err(protocol("expected PairingHello")),
     };
-    let (hello_id, peer_name, _peer_os, _peer_port) = peer_hello;
+    let (hello_id, peer_name, _peer_os, peer_port) = peer_hello;
     if hello_id != peer_id {
         return Err(protocol("PairingHello device_id does not match presented certificate"));
     }
+    let peer_listen_addr = if peer_port > 0 { SocketAddr::new(peer_addr.ip(), peer_port) } else { peer_addr };
 
     let code = conn.derive_pairing_code(local_id, peer_id)?;
     let pending =
@@ -299,7 +300,7 @@ async fn run_pairing(
             device_id: peer_id,
             display_name: peer_name.clone(),
             revoked: false,
-            last_addrs: vec![peer_addr.to_string()],
+            last_addrs: vec![peer_listen_addr.to_string()],
         },
     ];
     conn.send_frame(&PairingFrame::PairingComplete { accepted: true, members: members.clone() }).await?;
@@ -315,7 +316,7 @@ async fn run_pairing(
     let record = TrustedPeer {
         device_id: peer_id,
         display_name: peer_name.clone(),
-        last_addrs: vec![peer_addr],
+        last_addrs: vec![peer_listen_addr],
         paired_at_unix: unix_now_secs(),
         revoked: false,
     };
@@ -327,7 +328,7 @@ async fn run_pairing(
     }
     drop(conn);
 
-    Ok(PairingOutcome { peer_device_id: peer_id, peer_name, peer_addr, code, members: peer_members })
+    Ok(PairingOutcome { peer_device_id: peer_id, peer_name, peer_addr: peer_listen_addr, code, members: peer_members })
 }
 
 fn protocol(detail: &str) -> TransportError {

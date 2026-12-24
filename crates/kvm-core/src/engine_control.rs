@@ -7,9 +7,58 @@ use kvm_proto::{ControlChannel, DeviceId, EdgeSide, Frame, RevokeReason, ScreenI
 
 use crate::actions::{CoreAction, PeerDisconnectReason};
 use crate::engine::PeerGroupEngine;
-use crate::routing::{primary_screen_center, screen_world_rect};
+use crate::routing::{FocusMode, map_entry_to_screen, primary_screen_center, screen_world_rect};
 
 impl PeerGroupEngine {
+    /// 平台层上报本机光标触发了外轮廓共享边屏障：切出指针到对端设备。
+    pub fn on_local_edge_crossed(
+        &mut self,
+        edge_id: &str,
+        screen_id: &ScreenId,
+        edge: EdgeSide,
+        norm_pos_milli: u16,
+        now: Instant,
+    ) -> Vec<CoreAction> {
+        if !self.switches.can_share_outbound()
+            || self.routing.pointer_device != self.local_device
+            || self.routing.focus_locked
+            || self.held.has_held_buttons()
+        {
+            return Vec::new();
+        }
+        let found = self.workspace().shared_edges().into_iter().find(|se| {
+            se.id == edge_id
+                || se.endpoint_for(&self.local_device).is_some_and(|ep| &ep.screen_id == screen_id && ep.side == edge)
+        });
+        let Some(shared) = found else {
+            return Vec::new();
+        };
+        let Some(other) = shared.other_endpoint(&self.local_device).cloned() else {
+            return Vec::new();
+        };
+        if other.device_id == self.local_device || !self.is_peer_connected(&other.device_id) {
+            return Vec::new();
+        }
+        let world_xy =
+            map_entry_to_screen(self.workspace(), &other.device_id, &other.screen_id, other.side, norm_pos_milli)
+                .map_or((0, 0), |l| l.world_xy);
+        let mut out = Vec::new();
+        self.switch_pointer_to(
+            other.device_id,
+            other.screen_id.clone(),
+            other.side,
+            norm_pos_milli,
+            world_xy,
+            now,
+            &mut out,
+        );
+        if self.routing.focus_mode == FocusMode::Follow {
+            self.request_focus_switch(other.device_id, other.screen_id, now, &mut out);
+        }
+        self.sync_grab_mask(&mut out);
+        out
+    }
+
     pub(crate) fn emit_handoff_to_controller(
         &mut self,
         controller: DeviceId,

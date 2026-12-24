@@ -6,11 +6,13 @@ use kvm_layout::{
 };
 use kvm_proto::{DeviceId, EdgeSide, ScreenId};
 
+use serde::{Deserialize, Serialize};
+
 /// 默认边缘缓冲推入距离阈值（逻辑像素，对齐已验证原型 `EDGE_BUFFER_THRESHOLD = 14`）。
 pub const DEFAULT_EDGE_BUFFER_THRESHOLD: i32 = 14;
 
 /// 焦点屏幕的切换方式。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FocusMode {
     /// 默认：鼠标跨共享边只切换鼠标所在屏，点击后才切换焦点屏幕。
     Click,

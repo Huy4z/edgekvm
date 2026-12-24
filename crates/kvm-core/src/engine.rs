@@ -116,12 +116,24 @@ impl PeerGroupEngine {
         self.layout_sync.workspace()
     }
 
+    pub fn workspace_mut(&mut self) -> &mut Workspace {
+        self.layout_sync.workspace_mut()
+    }
+
     pub fn membership(&self) -> &MembershipState {
         &self.membership
     }
 
+    pub fn membership_mut(&mut self) -> &mut MembershipState {
+        &mut self.membership
+    }
+
     pub fn clipboard(&self) -> &ClipboardState {
         &self.clipboard
+    }
+
+    pub fn clipboard_mut(&mut self) -> &mut ClipboardState {
+        &mut self.clipboard
     }
 
     pub fn outbound_key_guard(&self) -> &KeyGuard {
@@ -272,6 +284,14 @@ impl PeerGroupEngine {
 
         self.last_grab = GrabMask::NONE;
         out.push(CoreAction::SetGrab(GrabMask::NONE));
+        out
+    }
+
+    /// 平台层上报本机物理键鼠活动：立刻收回所有入站控制租约并释放对应注入键位。
+    pub fn on_local_activity(&mut self) -> Vec<CoreAction> {
+        let mut out = Vec::new();
+        self.reclaim_all_incoming_leases(&mut out);
+        self.sync_grab_mask(&mut out);
         out
     }
 

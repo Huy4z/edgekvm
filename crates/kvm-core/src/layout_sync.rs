@@ -12,10 +12,11 @@ use kvm_layout::{
     resolve_overlap_position,
 };
 use kvm_proto::{DeviceId, Frame, WireDisplayGroup, WireGroupPlacement};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// 并发修改全局排布被更高全序快照覆盖时的温和冲突提示。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutConflictNotice {
     pub local_rev: u64,
     pub local_author: DeviceId,
