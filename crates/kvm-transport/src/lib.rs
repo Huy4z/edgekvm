@@ -1,9 +1,12 @@
 //! 网络传输层：自签名证书 + SHA-256 指纹白名单的双向 TLS（mTLS）、TCP 实现，
 //! 以及局域网发现、6 位配对码通道与持久化信任名单。
 //!
-//! 上层业务只看到 [`Connection`]：一个发帧通道 + 一个收帧通道。配对通道走独立的
-//! TLS 1.3 ALPN 与独立的 [`PairingFrame`](kvm_proto::PairingFrame) 编解码，绝不进入键鼠注入路径。
+//! 多设备对称直连由 [`PeerPool`] 承载：每台设备监听一个端口，按 ALPN 隔离配对通道
+//! 与业务通道，业务连接再按首字节 [`ChannelRole`] 隔离实时快控制流与文本剪贴板慢数据流。
+//! 底层连接通过 [`TransportBackend`] / [`PeerTransport`] 抽象，便于替换为其他传输实现；
+//! 旧的 [`Connection`] / [`TcpListener`] 保留以兼容单连接调用方。
 
+mod channel;
 mod connection;
 mod discovery;
 mod discovery_mock;
@@ -13,11 +16,20 @@ mod identity;
 mod pairing;
 mod pairing_guard;
 mod pairing_tls;
+mod peer_driver;
+mod peer_listener;
+mod peer_pool;
 mod reconnect;
+mod slow_channel;
 mod tcp;
 mod tls;
+mod transport_trait;
 mod trust;
 
+pub use channel::{
+    DEFAULT_RECV_QUEUE, DEFAULT_SEND_QUEUE, DEFAULT_WRITE_BATCH_BYTES, PeerLink, PeerLinkConfig, PeerLinkReceiver,
+    PeerLinkSender,
+};
 pub use connection::{Connection, SendError};
 pub use discovery::{
     BoxFuture, DEFAULT_DISCOVERY_PORT, DISCOVERY_MAGIC, DISCOVERY_PROTOCOL_VERSION, DiscoveredPeer, DiscoveryConfig,
@@ -28,16 +40,26 @@ pub use discovery::{
 pub use discovery_mock::{InMemoryDiscoveryHub, MockDiscovery};
 pub use discovery_udp::{UdpDiscovery, discover_local_interfaces};
 pub use identity::{Fingerprint, Identity};
+pub use kvm_proto::{ChannelRole, DEFAULT_CLIPBOARD_MAX_BYTES};
 pub use pairing::{
     DEFAULT_MAX_FAILURES, DEFAULT_MAX_PENDING_PER_IP, DEFAULT_MAX_PENDING_SESSIONS, DEFAULT_PAIRING_COOLDOWN,
     DEFAULT_PAIRING_SESSION_TTL, LocalPairingInfo, PAIRING_EXPORTER_LABEL, PAIRING_HANDSHAKE_TIMEOUT, PairingCode,
     PairingConfig, PairingGuard, PairingOutcome, PairingPrompt, PairingRole, PairingServer, PendingPairing,
-    derive_code_raw, pair_with_peer, pairing_context,
+    derive_code_raw, pair_as_responder, pair_with_peer, pairing_context,
 };
 pub use pairing_tls::{PairingConnection, PairingListener, PairingTlsSetup, connect_pairing};
+pub use peer_listener::{PeerListener, TcpTlsBackend};
+pub use peer_pool::{
+    DEFAULT_CHANNEL_SEND_QUEUE, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_RECONNECT_INTERVAL, DisconnectReason,
+    HEARTBEAT_TIMEOUT, PING_INTERVAL, PeerEvent, PeerInfo, PeerPool, PeerPoolConfig,
+};
 pub use reconnect::{ReconnectOutcome, reconnect_with_discovery};
+pub use slow_channel::{DEFAULT_CLIPBOARD_CHUNK_BYTES, DEFAULT_SLOW_SEND_QUEUE, SlowEvent, SlowLink, SlowLinkConfig};
 pub use tcp::{TcpListener, connect};
 pub use tls::TlsSetup;
+pub use transport_trait::{
+    AcceptedTransport, PeerTransport, TransportBackend, TransportContext, TransportListener, TrustedSet,
+};
 pub use trust::{SharedTrustStore, TrustStore, TrustedPeer, unix_now_secs};
 
 use thiserror::Error;

@@ -8,3 +8,6 @@ license.workspace = true
 kvm-event.workspace = true
 kvm-layout.workspace = true
 kvm-proto.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

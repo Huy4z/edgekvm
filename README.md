@@ -45,6 +45,10 @@ sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
 
 临时试用也可以直接用 `sudo` 运行（注意 `sudo` 下默认配置目录在 `/root/.config/edgekvm`，可用 `--config-dir` 指定）。
 
+## Windows 权限边界提示（UIPI）
+
+Windows 10/11 常规使用同样只需当前用户权限。受系统 UIPI 限制，普通完整性进程无法向管理员提权窗口（如任务管理器、管理员 PowerShell）注入键鼠，也无法捕获 UAC 安全桌面与 `Win+L` 锁屏界面上的输入。此时 `SendInput` 返回 0，EdgeKVM 只做有界重试（最多重试一次，绝不死循环），并返回 `PlatformError::PermissionDenied` 与提权窗口权限边界提示；如确需控制提权窗口，可显式以管理员权限启动 EdgeKVM（UAC 安全桌面与锁屏界面仍无法触达）。
+
 ## 手动真机联调（两台 Ubuntu）
 
 1. **两台机器各自生成身份证书并记下指纹**：

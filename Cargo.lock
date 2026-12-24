@@ -504,6 +504,9 @@ dependencies = [
  "kvm-event",
  "kvm-layout",
  "kvm-proto",
+ "serde",
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]
@@ -544,9 +547,11 @@ dependencies = [
  "kvm-proto",
  "reis",
  "serde",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
  "zbus",
 ]
 
