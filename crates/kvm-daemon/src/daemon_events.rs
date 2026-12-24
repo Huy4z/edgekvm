@@ -50,6 +50,13 @@ where
             let actions = rt.engine.on_local_activity();
             rt.apply_actions(actions, now).await;
         }
+        CaptureEvent::SessionReset => {
+            let actions = rt.engine.emergency_escape(now);
+            rt.apply_actions(actions, now).await;
+            let _ = rt.platform.injector.release_all();
+            rt.sync_barriers();
+            rt.emit(DaemonEvent::StateChanged);
+        }
     }
 }
 
