@@ -5,10 +5,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
+use kvm_daemon::backends::{CaptureBackend, InjectorBackend};
 use kvm_daemon::runtime::{SessionOutcome, run_session};
-use kvm_event::InputEvent;
 use kvm_event::keycode::Hotkey;
-use kvm_platform::{InputCapture, InputEmulation, NullCapture, NullEmulation, PlatformError};
 use kvm_proto::Frame;
 use kvm_transport::{Fingerprint, Identity, TcpListener, TlsSetup, connect};
 use tokio::sync::watch;
@@ -80,83 +79,6 @@ struct SessionArgs {
     no_emulate: bool,
 }
 
-enum CaptureBackend {
-    #[cfg(target_os = "linux")]
-    Linux(kvm_platform::linux::LinuxCapture),
-    Null(NullCapture),
-}
-
-impl CaptureBackend {
-    fn open(no_capture: bool, devices: &[PathBuf]) -> Result<Self> {
-        if no_capture {
-            info!("capture disabled (--no-capture)");
-            return Ok(Self::Null(NullCapture));
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let cap = kvm_platform::linux::LinuxCapture::open(devices)?;
-            Ok(Self::Linux(cap))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = devices;
-            bail!("only Linux evdev capture is implemented in Phase 1")
-        }
-    }
-}
-
-impl InputCapture for CaptureBackend {
-    async fn next_event(&mut self) -> std::result::Result<InputEvent, PlatformError> {
-        match self {
-            #[cfg(target_os = "linux")]
-            Self::Linux(c) => c.next_event().await,
-            Self::Null(c) => c.next_event().await,
-        }
-    }
-
-    fn set_grab(&mut self, grab: bool) -> std::result::Result<(), PlatformError> {
-        match self {
-            #[cfg(target_os = "linux")]
-            Self::Linux(c) => c.set_grab(grab),
-            Self::Null(c) => c.set_grab(grab),
-        }
-    }
-}
-
-enum EmulationBackend {
-    #[cfg(target_os = "linux")]
-    Linux(kvm_platform::linux::LinuxEmulation),
-    Null(NullEmulation),
-}
-
-impl EmulationBackend {
-    fn open(no_emulate: bool) -> Result<Self> {
-        if no_emulate {
-            info!("emulation disabled (--no-emulate)");
-            return Ok(Self::Null(NullEmulation));
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let emu = kvm_platform::linux::LinuxEmulation::open()?;
-            Ok(Self::Linux(emu))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            bail!("only Linux uinput emulation is implemented in Phase 1")
-        }
-    }
-}
-
-impl InputEmulation for EmulationBackend {
-    fn inject(&mut self, event: InputEvent) -> std::result::Result<(), PlatformError> {
-        match self {
-            #[cfg(target_os = "linux")]
-            Self::Linux(e) => e.inject(event),
-            Self::Null(e) => e.inject(event),
-        }
-    }
-}
-
 fn default_config_dir() -> Result<PathBuf> {
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.is_empty()
@@ -207,7 +129,7 @@ fn cmd_id(config_dir: &Path) -> Result<()> {
 fn cmd_check() -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        let chk = kvm_platform::linux::check_environment();
+        let chk = kvm_platform::linux_fallback::check_environment();
         println!(
             "/dev/uinput : {}",
             if chk.uinput_ok {
@@ -262,7 +184,7 @@ async fn cmd_listen(config_dir: &Path, bind: &str, args: SessionArgs) -> Result<
     let tls = TlsSetup::new(&id, &trusted)?;
 
     let mut capture = CaptureBackend::open(args.no_capture, &args.devices)?;
-    let mut emulation = EmulationBackend::open(args.no_emulate)?;
+    let mut injector = InjectorBackend::open(args.no_emulate)?;
     let listener = TcpListener::bind(bind, &tls).await?;
     let mut shutdown = spawn_shutdown_signal();
 
@@ -282,9 +204,9 @@ async fn cmd_listen(config_dir: &Path, bind: &str, args: SessionArgs) -> Result<
             }
         };
         info!(peer = %conn.peer_addr, peer_fp = ?conn.peer_fingerprint, "peer authenticated");
-        let outcome = run_session(conn, &mut capture, &mut emulation, hotkey.clone(), true, shutdown.clone()).await;
+        let outcome = run_session(conn, &mut capture, &mut injector, hotkey.clone(), true, shutdown.clone()).await;
         info!(?outcome, "session ended");
-        if matches!(outcome, SessionOutcome::Shutdown | SessionOutcome::CaptureClosed) {
+        if matches!(outcome, SessionOutcome::Shutdown | SessionOutcome::CaptureClosed | SessionOutcome::EscapeHotkey) {
             break;
         }
     }
@@ -298,7 +220,7 @@ async fn cmd_connect(config_dir: &Path, addr: &str, args: SessionArgs) -> Result
     let tls = TlsSetup::new(&id, &trusted)?;
 
     let mut capture = CaptureBackend::open(args.no_capture, &args.devices)?;
-    let mut emulation = EmulationBackend::open(args.no_emulate)?;
+    let mut injector = InjectorBackend::open(args.no_emulate)?;
     let mut shutdown = spawn_shutdown_signal();
 
     info!(target = %addr, fp = %id.fingerprint, hotkey = %args.hotkey, "connecting to peer");
@@ -319,9 +241,12 @@ async fn cmd_connect(config_dir: &Path, addr: &str, args: SessionArgs) -> Result
                 backoff = Duration::from_secs(1);
                 info!(peer = %conn.peer_addr, peer_fp = ?conn.peer_fingerprint, "connected and authenticated");
                 let outcome =
-                    run_session(conn, &mut capture, &mut emulation, hotkey.clone(), false, shutdown.clone()).await;
+                    run_session(conn, &mut capture, &mut injector, hotkey.clone(), false, shutdown.clone()).await;
                 info!(?outcome, "session ended");
-                if matches!(outcome, SessionOutcome::Shutdown | SessionOutcome::CaptureClosed) {
+                if matches!(
+                    outcome,
+                    SessionOutcome::Shutdown | SessionOutcome::CaptureClosed | SessionOutcome::EscapeHotkey
+                ) {
                     break;
                 }
             }
