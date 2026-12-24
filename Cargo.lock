@@ -422,9 +422,11 @@ dependencies = [
  "kvm-event",
  "kvm-layout",
  "kvm-proto",
+ "sha2",
  "thiserror",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

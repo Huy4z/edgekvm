@@ -1,7 +1,4 @@
-//! Windows 平台占位（二期扩展：PMv2 + 低级钩子/Raw Input + `SendInput` + 剪贴板监听）。
-//!
-//! 目标能力与 Wayland 主路径一致（独立键鼠抓取掩码 + OS 边缘屏障）；当前所有入口
-//! 干净返回 [`PlatformError::Unsupported`]，等待 #21 填充真实 Win32 实现。
+//! 非 Windows 构建下的占位实现：保持 4 个平台类型在 Linux 也可被引用，但明确返回 `Unsupported`。
 
 use kvm_event::InputEvent;
 use kvm_layout::DisplayGroup;
@@ -12,20 +9,20 @@ use crate::{
     GrabMask, InputInjector, PlatformError, TextClipboard,
 };
 
-const UNSUPPORTED_DISPLAY: &str = "Windows display group provider is planned for Phase 2";
-const UNSUPPORTED_CAPTURE: &str = "Windows edge input capture is planned for Phase 2";
-const UNSUPPORTED_INJECT: &str = "Windows input injector is planned for Phase 2";
-const UNSUPPORTED_CLIPBOARD: &str = "Windows text clipboard is planned for Phase 2";
+const UNSUPPORTED_DISPLAY: &str = "Windows display group provider requires a Windows target";
+const UNSUPPORTED_CAPTURE: &str = "Windows edge input capture requires a Windows target";
+const UNSUPPORTED_INJECT: &str = "Windows input injector requires a Windows target";
+const UNSUPPORTED_CLIPBOARD: &str = "Windows text clipboard requires a Windows target";
 
-pub struct WindowsDisplayGroup;
+pub struct WindowsDisplayGroupProvider;
 
-impl WindowsDisplayGroup {
+impl WindowsDisplayGroupProvider {
     pub fn open() -> Result<Self, PlatformError> {
         Err(PlatformError::Unsupported(UNSUPPORTED_DISPLAY))
     }
 }
 
-impl DisplayGroupProvider for WindowsDisplayGroup {
+impl DisplayGroupProvider for WindowsDisplayGroupProvider {
     async fn current_display_group(&self) -> Result<DisplayGroup, PlatformError> {
         Err(PlatformError::Unsupported(UNSUPPORTED_DISPLAY))
     }
@@ -65,15 +62,15 @@ impl EdgeInputCapture for WindowsEdgeCapture {
     }
 }
 
-pub struct WindowsInjector;
+pub struct WindowsInputInjector;
 
-impl WindowsInjector {
+impl WindowsInputInjector {
     pub fn open() -> Result<Self, PlatformError> {
         Err(PlatformError::Unsupported(UNSUPPORTED_INJECT))
     }
 }
 
-impl InputInjector for WindowsInjector {
+impl InputInjector for WindowsInputInjector {
     fn inject(&mut self, _event: InputEvent) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported(UNSUPPORTED_INJECT))
     }
@@ -106,5 +103,18 @@ impl TextClipboard for WindowsTextClipboard {
 
     async fn next_change(&mut self) -> Result<ClipboardChange, PlatformError> {
         Err(PlatformError::Unsupported(UNSUPPORTED_CLIPBOARD))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn non_windows_stubs_report_unsupported() {
+        assert!(matches!(WindowsDisplayGroupProvider::open(), Err(PlatformError::Unsupported(_))));
+        assert!(matches!(WindowsEdgeCapture::open(), Err(PlatformError::Unsupported(_))));
+        assert!(matches!(WindowsInputInjector::open(), Err(PlatformError::Unsupported(_))));
+        assert!(matches!(WindowsTextClipboard::open(), Err(PlatformError::Unsupported(_))));
     }
 }

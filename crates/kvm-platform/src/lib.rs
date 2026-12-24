@@ -20,6 +20,8 @@ pub use traits::*;
 
 pub mod mock;
 
+pub mod windows;
+
 #[cfg(target_os = "linux")]
 pub mod linux_fallback;
 
