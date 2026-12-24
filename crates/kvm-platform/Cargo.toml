@@ -14,3 +14,7 @@ tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev.workspace = true
+serde.workspace = true
+zbus = { version = "6", default-features = false, features = ["tokio", "proxy"] }
+futures-util = "0.3"
+reis = { version = "0.7", features = ["tokio"] }

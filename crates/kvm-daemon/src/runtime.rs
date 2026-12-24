@@ -84,6 +84,12 @@ where
                     Ok(CaptureEvent::LocalActivity) => {
                         debug!("local physical input activity observed");
                     }
+                    Ok(CaptureEvent::SessionReset) => {
+                        warn!("capture session reset; releasing all injected keys and buttons");
+                        if let Err(e) = emulation.release_all() {
+                            warn!(error = %e, "failed to release all injected inputs after session reset");
+                        }
+                    }
                     Err(e) => {
                         warn!(error = %e, "input capture stopped");
                         cleanup(&mut session, capture, emulation);

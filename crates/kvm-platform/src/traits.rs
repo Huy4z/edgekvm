@@ -85,6 +85,8 @@ pub enum CaptureEvent {
     EscapeHotkeyTriggered,
     /// 本机物理键鼠活动（用于被控端收回控制权）。
     LocalActivity,
+    /// 捕获会话重置/外设热插拔/会话停用：上层必须立即全量释放已注入按键与按钮。
+    SessionReset,
 }
 
 /// 纯文本剪贴板变化通知。

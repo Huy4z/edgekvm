@@ -20,6 +20,8 @@ pub use traits::*;
 
 pub mod mock;
 
+pub mod wayland;
+
 #[cfg(target_os = "linux")]
 pub mod linux_fallback;
 
@@ -35,4 +37,10 @@ pub enum PlatformError {
     Io(#[from] std::io::Error),
     #[error("unsupported platform feature: {0}")]
     Unsupported(&'static str),
+    #[error("desktop portal/backend unavailable: {0}")]
+    Unavailable(String),
+    #[error("input queue is full (backpressure)")]
+    Backpressure,
+    #[error("operation timed out: {0}")]
+    Timeout(&'static str),
 }
