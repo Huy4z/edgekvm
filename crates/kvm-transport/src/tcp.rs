@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use kvm_proto::ALPN_BUSINESS;
 use rustls::pki_types::ServerName;
 use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::time::timeout;
@@ -37,6 +38,9 @@ impl TcpListener {
             .await
             .map_err(|_| TransportError::Timeout)?
             .map_err(classify_handshake_error)?;
+        if tls.get_ref().1.alpn_protocol() != Some(ALPN_BUSINESS) {
+            return Err(TransportError::Handshake("business connection ALPN mismatch".to_string()));
+        }
         let fp = tls.get_ref().1.peer_certificates().and_then(|c| c.first()).map(Fingerprint::of);
         Ok(Connection::spawn(tls, peer_addr, fp))
     }
@@ -53,6 +57,9 @@ pub async fn connect(addr: impl ToSocketAddrs, tls: &TlsSetup) -> Result<Connect
         .await
         .map_err(|_| TransportError::Timeout)?
         .map_err(classify_handshake_error)?;
+    if stream.get_ref().1.alpn_protocol() != Some(ALPN_BUSINESS) {
+        return Err(TransportError::Handshake("business connection ALPN mismatch".to_string()));
+    }
     let fp = stream.get_ref().1.peer_certificates().and_then(|c| c.first()).map(Fingerprint::of);
     // TLS 1.3 中服务端对客户端证书的拒绝可能在握手“完成”后才到达，
     // 表现为第一次读取时收到告警。上层会把它当作普通断线处理。

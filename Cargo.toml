@@ -9,13 +9,17 @@ license = "MIT"
 
 [workspace.dependencies]
 kvm-event = { path = "crates/kvm-event" }
+kvm-layout = { path = "crates/kvm-layout" }
 kvm-proto = { path = "crates/kvm-proto" }
+kvm-core = { path = "crates/kvm-core" }
 kvm-transport = { path = "crates/kvm-transport" }
 kvm-platform = { path = "crates/kvm-platform" }
 
 thiserror = "2"
 anyhow = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "fs", "sync", "time", "signal"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 clap = { version = "4", features = ["derive"] }
@@ -23,4 +27,5 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem"] }
 sha2 = "0.10"
+ring = "0.17"
 evdev = { version = "0.13", features = ["tokio"] }

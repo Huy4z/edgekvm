@@ -18,13 +18,25 @@ pub enum ScrollAxis {
 /// 鼠标移动用相对位移（和内核 evdev 一致），不携带屏幕坐标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InputEvent {
-    MouseMotion { dx: i16, dy: i16 },
+    MouseMotion {
+        dx: i16,
+        dy: i16,
+    },
     /// `button` 为 evdev 按钮码，例如 `BTN_LEFT = 0x110`。
-    MouseButton { button: u16, pressed: bool },
+    MouseButton {
+        button: u16,
+        pressed: bool,
+    },
     /// `value` 以“滚轮格”为单位，正数向上/向右。
-    MouseScroll { axis: ScrollAxis, value: i16 },
+    MouseScroll {
+        axis: ScrollAxis,
+        value: i16,
+    },
     /// `code` 为 evdev 键码，例如 `KEY_A = 30`。不传自动连发（由接收端系统自己处理）。
-    Key { code: u16, pressed: bool },
+    Key {
+        code: u16,
+        pressed: bool,
+    },
 }
 
 impl InputEvent {

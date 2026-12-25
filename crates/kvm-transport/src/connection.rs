@@ -48,26 +48,28 @@ impl Connection {
         let (in_tx, in_rx) = mpsc::channel::<Frame>(RECV_QUEUE);
 
         let reader = tokio::spawn(async move {
-            let mut payload = [0u8; kvm_proto::MAX_PAYLOAD];
+            let mut payload = Vec::new();
             loop {
                 let mut header = [0u8; HEADER_LEN];
                 if let Err(e) = rd.read_exact(&mut header).await {
                     debug!("connection read ended: {e}");
                     return;
                 }
-                let frame = match decode_header(header) {
-                    Ok((ty, len)) => {
-                        if let Err(e) = rd.read_exact(&mut payload[..len]).await {
-                            debug!("connection read ended: {e}");
-                            return;
-                        }
-                        decode_payload(ty, &payload[..len])
+                let (ty, len) = match decode_header(header) {
+                    Ok(parts) => parts,
+                    Err(e) => {
+                        tracing::warn!("malformed frame from peer, closing: {e}");
+                        return;
                     }
-                    Err(e) => Err(e),
                 };
-                match frame {
-                    Ok(f) => {
-                        if in_tx.send(f).await.is_err() {
+                payload.resize(len, 0);
+                if let Err(e) = rd.read_exact(&mut payload[..len]).await {
+                    debug!("connection read ended: {e}");
+                    return;
+                }
+                match decode_payload(ty, &payload[..len]) {
+                    Ok(frame) => {
+                        if in_tx.send(frame).await.is_err() {
                             return;
                         }
                     }
