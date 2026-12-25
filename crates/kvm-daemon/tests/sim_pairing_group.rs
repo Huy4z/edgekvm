@@ -6,6 +6,8 @@ mod sim_harness;
 use std::time::Duration;
 
 use kvm_core::LocalSwitches;
+use kvm_event::InputEvent;
+use kvm_event::keycode::KEY_A;
 use kvm_transport::InMemoryDiscoveryHub;
 use sim_harness::{SimNode, pair_nodes, wait_group_converged, wait_until};
 
@@ -80,6 +82,60 @@ async fn discovery_pair_once_join_whole_group_and_group_wide_revocation() {
     a.shutdown().await;
     b.shutdown().await;
     c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn self_leave_then_re_pair_in_same_session_restores_connectivity_without_revocation() {
+    let hub = InMemoryDiscoveryHub::new();
+    let a = SimNode::spawn(&hub, "sc1-repair-a", "Laptop-A").await;
+    let b = SimNode::spawn(&hub, "sc1-repair-b", "Desktop-B").await;
+
+    pair_nodes(&a, &b).await;
+    wait_group_converged(&[&a, &b]).await;
+
+    // B 主动退群 -> 双端互相撤销并断开连接。
+    b.handle.self_leave().await.unwrap();
+    wait_until("B leaves and A sees B revoked", Duration::from_secs(5), || async {
+        let b_empty = b.handle.snapshot().await.map(|s| s.peers.iter().all(|p| !p.online)).unwrap_or(false);
+        let a_sees_b_revoked = a
+            .handle
+            .snapshot()
+            .await
+            .map(|s| s.peers.iter().any(|p| p.device_id == b.id() && p.revoked && !p.online))
+            .unwrap_or(false);
+        b_empty && a_sees_b_revoked
+    })
+    .await;
+
+    // 同一会话内由刚退群的 B 重新发起 6 位配对码配对 -> 清除双方墓碑并恢复直连。
+    pair_nodes(&b, &a).await;
+    wait_group_converged(&[&b, &a]).await;
+
+    // 超过多个重连/心跳周期后，重新配对的设备仍保持在线且未被墓碑二次撤销。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for (local, peer, label) in [(&a, b.id(), "A sees B"), (&b, a.id(), "B sees A")] {
+        let snap = local.handle.snapshot().await.unwrap();
+        assert!(
+            snap.peers.iter().any(|p| p.device_id == peer && p.online && !p.revoked),
+            "{label} must stay online and unrevoked after re-pairing: {:?}",
+            snap.peers
+        );
+    }
+
+    // 验证恢复的不只是状态记录：A 通过快捷键直切焦点到 B 后，按键可真正到达 B。
+    let _ = b.injector.take();
+    a.handle.switch_focus_to_device(b.id()).await.unwrap();
+    a.capture.push_input(InputEvent::Key { code: KEY_A, pressed: true }).await;
+    a.capture.push_input(InputEvent::Key { code: KEY_A, pressed: false }).await;
+    wait_until("B receives keyboard input after re-pairing", Duration::from_secs(3), || async {
+        let evs = b.injector.snapshot();
+        evs.contains(&InputEvent::Key { code: KEY_A, pressed: true })
+            && evs.contains(&InputEvent::Key { code: KEY_A, pressed: false })
+    })
+    .await;
+
+    a.shutdown().await;
+    b.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

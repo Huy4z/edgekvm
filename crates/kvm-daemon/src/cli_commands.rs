@@ -18,13 +18,7 @@ pub const DEFAULT_BIND: &str = "0.0.0.0:24800";
 pub const DEFAULT_CONTROL_BIND: &str = "127.0.0.1:24801";
 
 pub fn default_config_dir() -> Result<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
-        return Ok(PathBuf::from(xdg).join("edgekvm"));
-    }
-    let home = std::env::var("HOME").context("HOME environment variable is not set")?;
-    Ok(PathBuf::from(home).join(".config").join("edgekvm"))
+    kvm_daemon::config::default_config_dir_from_env()
 }
 
 pub fn cmd_id(config_dir: &Path) -> Result<()> {

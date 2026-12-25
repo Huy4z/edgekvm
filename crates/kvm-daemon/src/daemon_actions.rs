@@ -9,10 +9,13 @@ use anyhow::anyhow;
 use kvm_core::{CoreAction, PeerDisconnectReason, PeerGroupEngine};
 use kvm_layout::world_to_screen_local;
 use kvm_platform::{
-    BarrierSegment, DisplayGroupProvider, EdgeInputCapture, GrabMask as PlatformGrabMask, InputInjector, TextClipboard,
+    DisplayGroupProvider, EdgeInputCapture, EdgePortalSegment, GrabMask as PlatformGrabMask, InputInjector,
+    TextClipboard,
 };
 use kvm_proto::{ClipboardRejectReason, DeviceId, Frame, ScreenId};
-use kvm_transport::{LanDiscovery, PeerPool, SendError, SharedTrustStore, TrustedPeer, unix_now_secs};
+use kvm_transport::{
+    DisconnectReason, LanDiscovery, PeerPool, SendError, SharedTrustStore, TrustedPeer, unix_now_secs,
+};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{debug, warn};
 
@@ -23,7 +26,7 @@ use crate::daemon_handle::DaemonCommand;
 use crate::daemon_pairing::{PairingManager, parse_peer_addrs};
 use crate::daemon_state::{
     DaemonEvent, LayoutConflictSummary, PendingApprovalSummary, build_daemon_snapshot, build_workspace_snapshot,
-    compute_local_barriers,
+    compute_local_edge_portals,
 };
 
 const GRACEFUL_FLUSH_WAIT: Duration = Duration::from_millis(25);
@@ -41,7 +44,7 @@ pub(crate) struct DaemonRuntime<D, C, I, B> {
     pub(crate) clipboard_tx: mpsc::UnboundedSender<ClipboardTaskEvent>,
     pub(crate) events_tx: broadcast::Sender<DaemonEvent>,
     pub(crate) last_grab: PlatformGrabMask,
-    pub(crate) last_barriers: Vec<BarrierSegment>,
+    pub(crate) last_edge_portals: Vec<EdgePortalSegment>,
     pub(crate) recent_layout_conflict: Option<LayoutConflictSummary>,
     pub(crate) last_discovery_reconnect: Instant,
     pub(crate) discovery_reconnect_inflight: bool,
@@ -69,6 +72,7 @@ where
                     &self.config.display_name,
                     self.pairing.pending_summaries(),
                     self.recent_layout_conflict.clone(),
+                    self.platform.capture.capabilities(),
                 );
                 let _ = reply.send(snap);
             }
@@ -107,7 +111,7 @@ where
                 let res = match self.engine.drag_device(&device_id, x, y) {
                     Ok((_snap_res, actions)) => {
                         self.apply_actions(actions, now).await;
-                        self.sync_barriers();
+                        self.sync_edge_portals();
                         self.persist_state();
                         self.emit(DaemonEvent::StateChanged);
                         Ok(build_workspace_snapshot(self.engine.workspace()))
@@ -120,7 +124,7 @@ where
                 let actions = self.engine.remove_device(device_id, now);
                 self.apply_actions(actions, now).await;
                 self.sync_membership_to_transport();
-                self.sync_barriers();
+                self.sync_edge_portals();
                 self.persist_state();
                 self.emit(DaemonEvent::StateChanged);
                 let _ = reply.send(Ok(()));
@@ -132,7 +136,7 @@ where
                 let escape = self.engine.emergency_escape(now);
                 self.apply_actions(escape, now).await;
                 let _ = self.platform.injector.release_all();
-                self.sync_barriers();
+                self.sync_edge_portals();
                 self.persist_state();
                 self.emit(DaemonEvent::StateChanged);
                 let _ = reply.send(Ok(()));
@@ -141,6 +145,7 @@ where
                 self.pairing.set_allow_discovery_and_pairing(switches.allow_discovery_and_pairing);
                 let actions = self.engine.set_switches(switches, now);
                 self.apply_actions(actions, now).await;
+                self.sync_edge_portals();
                 self.persist_state();
                 self.emit(DaemonEvent::StateChanged);
                 let _ = reply.send(Ok(()));
@@ -154,6 +159,7 @@ where
             }
             DaemonCommand::SetFocusLocked { locked, reply } => {
                 self.engine.set_focus_locked(locked);
+                self.sync_edge_portals();
                 self.persist_state();
                 self.emit(DaemonEvent::StateChanged);
                 let _ = reply.send(Ok(()));
@@ -178,6 +184,7 @@ where
             }
             DaemonCommand::SetClipboardMaxBytes { max_bytes, reply } => {
                 self.engine.set_clipboard_max_bytes(max_bytes);
+                self.pool.set_max_clipboard_bytes(max_bytes);
                 self.persist_state();
                 self.emit(DaemonEvent::StateChanged);
                 let _ = reply.send(Ok(()));
@@ -261,13 +268,26 @@ where
                 }
                 CoreAction::ServeClipboard { to, rev } => {
                     if let Some(text) = self.clipboard_cache.get(rev) {
-                        spawn_serve_clipboard(self.pool.clone(), self.local_id, to, rev, text);
+                        spawn_serve_clipboard(
+                            self.pool.clone(),
+                            self.local_id,
+                            to,
+                            rev,
+                            text,
+                            self.clipboard_tx.clone(),
+                        );
                     } else {
-                        spawn_reject_clipboard(self.pool.clone(), to, rev, ClipboardRejectReason::NotFound);
+                        spawn_reject_clipboard(
+                            self.pool.clone(),
+                            to,
+                            rev,
+                            ClipboardRejectReason::NotFound,
+                            self.clipboard_tx.clone(),
+                        );
                     }
                 }
                 CoreAction::RejectClipboard { to, rev, reason } => {
-                    spawn_reject_clipboard(self.pool.clone(), to, rev, reason);
+                    spawn_reject_clipboard(self.pool.clone(), to, rev, reason, self.clipboard_tx.clone());
                 }
                 CoreAction::ApplyLocalClipboard { rev, owner, text, .. } => {
                     let byte_len = text.len();
@@ -297,13 +317,17 @@ where
                     }
                     self.pool.revoke_peer(peer);
                 }
-                PeerDisconnectReason::HeartbeatTimeout
-                | PeerDisconnectReason::Backpressure
-                | PeerDisconnectReason::VersionMismatch(_) => {
-                    self.pool.revoke_peer(peer);
+                PeerDisconnectReason::HeartbeatTimeout => {
+                    self.pool.disconnect_peer(peer, DisconnectReason::HeartbeatTimeout);
+                }
+                PeerDisconnectReason::Backpressure => {
+                    self.pool.disconnect_peer(peer, DisconnectReason::Backpressure);
+                }
+                PeerDisconnectReason::VersionMismatch(_) => {
+                    self.pool.disconnect_peer(peer, DisconnectReason::PeerClosed);
                 }
             }
-            self.sync_barriers();
+            self.sync_edge_portals();
         }
 
         for peer in backpressure_peers {
@@ -367,13 +391,18 @@ where
         }
     }
 
-    pub(crate) fn sync_barriers(&mut self) {
-        let next = compute_local_barriers(self.engine.workspace(), &self.local_id);
-        if next != self.last_barriers {
-            if let Err(err) = self.platform.capture.update_barriers(&next) {
-                debug!(error = %err, "failed to update edge barriers");
+    pub(crate) fn sync_edge_portals(&mut self) {
+        let next = compute_local_edge_portals(
+            self.engine.workspace(),
+            &self.local_id,
+            self.engine.routing().focus_locked,
+            self.engine.switches().can_share_outbound(),
+        );
+        if next != self.last_edge_portals {
+            if let Err(err) = self.platform.capture.update_edge_portals(&next) {
+                debug!(error = %err, "failed to update edge portals");
             }
-            self.last_barriers = next;
+            self.last_edge_portals = next;
         }
     }
 

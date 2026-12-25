@@ -76,7 +76,7 @@ impl PeerGroupEngine {
         Ok((res, actions))
     }
 
-    /// 本机屏幕拓扑变更（热拔插）：更新工作区并广播单写权威 `DisplayGroupUpdate`。
+    /// 本机屏组变更（热插拔）：更新工作区并广播单写权威 `DisplayGroupUpdate`。
     pub fn update_local_display_group(
         &mut self,
         new_group: DisplayGroup,
@@ -146,22 +146,20 @@ impl PeerGroupEngine {
         self.peers.insert(peer.0, PeerConnectionState::new(peer, now));
         let _ = self.layout_sync.workspace_mut().set_online(&peer, true);
 
-        let mut out = vec![
-            CoreAction::Send {
-                to: peer,
-                frame: Frame::PeerHello {
-                    version: PROTOCOL_VERSION,
-                    capabilities: 0,
-                    device_id: self.local_device,
-                    display_name: self.display_name.clone(),
-                },
+        let mut out = vec![CoreAction::Send {
+            to: peer,
+            frame: Frame::PeerHello {
+                version: PROTOCOL_VERSION,
+                capabilities: 0,
+                device_id: self.local_device,
+                display_name: self.display_name.clone(),
             },
-            CoreAction::Send { to: peer, frame: self.layout_sync.digest_frame() },
-            CoreAction::Send { to: peer, frame: self.membership.sync_frame() },
-        ];
-        if let Some(dg) = self.layout_sync.local_display_group_frame() {
+        }];
+        for dg in self.layout_sync.known_display_group_frames(Some(peer)) {
             out.push(CoreAction::Send { to: peer, frame: dg });
         }
+        out.push(CoreAction::Send { to: peer, frame: self.layout_sync.digest_frame() });
+        out.push(CoreAction::Send { to: peer, frame: self.membership.sync_frame() });
         if self.switches.can_sync_clipboard()
             && let Some(offer) = self.clipboard.latest_local().copied()
         {
@@ -219,8 +217,11 @@ impl PeerGroupEngine {
         out: &mut Vec<CoreAction>,
     ) {
         match self.membership.apply_sync(rev, author_id, members, self.switches.auto_trust_peer_introduced()) {
-            MembershipSyncOutcome::Accepted { forward, newly_revoked, newly_pending, .. } => {
+            MembershipSyncOutcome::Accepted { forward, reply, newly_revoked, newly_pending, .. } => {
                 out.extend(self.broadcast_frame(forward, Some(from)));
+                if let Some(merged_reply) = reply {
+                    out.push(CoreAction::Send { to: from, frame: merged_reply });
+                }
                 for pending in newly_pending {
                     out.push(CoreAction::PendingPeerApproval(pending));
                 }

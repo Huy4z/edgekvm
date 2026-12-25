@@ -109,6 +109,7 @@ pub fn identity_less_than(limit: DeviceId) -> Identity {
 
 pub async fn raw_dial(
     identity: Arc<Identity>,
+    expected_peer_id: DeviceId,
     trusted: impl IntoIterator<Item = DeviceId>,
     addr: SocketAddr,
     role: ChannelRole,
@@ -120,7 +121,7 @@ pub async fn raw_dial(
         handshake_timeout: Duration::from_millis(800),
     };
     match role {
-        ChannelRole::FastControl => backend.dial_fast(addr, context).await.unwrap(),
-        ChannelRole::SlowData => backend.dial_slow(addr, context).await.unwrap(),
+        ChannelRole::FastControl => backend.dial_fast(addr, expected_peer_id, context).await.unwrap(),
+        ChannelRole::SlowData => backend.dial_slow(addr, expected_peer_id, context).await.unwrap(),
     }
 }

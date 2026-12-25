@@ -32,7 +32,7 @@ scripts/firewall/   # Linux ufw/firewalld 与 Windows Private 配置文件放行
 ## 三、安全与权限边界
 
 - **传输认证**：自签名证书 + SHA-256 指纹白名单 mTLS；首次通过 6 位**配对码**（绑定 TLS 1.3 握手导出密钥材料）完成双端人工核对，配对通道与业务通道按 ALPN 严格隔离。
-- **Linux**：Ubuntu GNOME Wayland 主路径走 `xdg-desktop-portal`（`RemoteDesktop` + `InputCapture` + `Clipboard` + `libei`），用户会话内免特权运行；门户不可用才回退 `evdev`/`uinput` 兜底（需 `input` 组与 uinput udev 规则，且不支持边缘屏障与剪贴板）。
+- **Linux**：Ubuntu GNOME Wayland 主路径走 `xdg-desktop-portal`（`RemoteDesktop` + `InputCapture` + `Clipboard` + `libei`），用户会话内免特权运行；门户不可用才回退 `evdev`/`uinput` 兜底（需 `input` 组与 uinput udev 规则，且不支持**共享边捕获**与**文本剪贴板**）。
 - **Windows**：常规使用只需当前用户权限；UIPI 下普通完整性进程无法控制管理员提权窗口，也无法触达 UAC 安全桌面与 `Win+L` 锁屏；`SendInput` 返回 0 时只做有界重试并返回 `PermissionDenied`，绝不死循环。
 - **防火墙**：只放行专用网络（Windows `-Profile Private`、Linux 私网网段/`home` zone）上的 TCP `24800` 与 UDP `42421`；**控制界面**自检失败时引导到 `edgekvm firewall --print`。
 - **自启与卸载**：默认安装当前用户最小权限自启（Linux XDG autostart / 可选 `systemd --user`，Windows `HKCU\...\Run`）；仅 Windows 为控制提权窗口提供可选 `--elevated` 计划任务 XML（`RunLevel=HighestAvailable`）。`--purge-identity` / `edgekvm uninstall` 清理自启项与已知本地身份/信任/状态/令牌文件。

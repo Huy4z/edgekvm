@@ -14,7 +14,7 @@ use super::discovery::{DeviceInfo, open_devices};
 use super::injector::UinputDevices;
 use super::router::{DeviceRoutePlan, EscapeHotkeyDetector, RouteDecision};
 use super::translator::EvdevTranslator;
-use crate::{BarrierSegment, CaptureCapabilities, CaptureEvent, EdgeInputCapture, GrabMask, PlatformError};
+use crate::{CaptureCapabilities, CaptureEvent, EdgeInputCapture, EdgePortalSegment, GrabMask, PlatformError};
 
 const EVENT_QUEUE: usize = 2048;
 
@@ -34,9 +34,9 @@ pub struct LinuxFallbackCapture {
 }
 
 impl LinuxFallbackCapture {
-    /// 兜底路径支持鼠标/键盘独立掩码（复合设备分流回注），但不支持 OS 边缘屏障。
+    /// 兜底路径支持鼠标/键盘独立掩码（复合设备分流回注），但不支持 OS 共享边触发区。
     pub const CAPABILITIES: CaptureCapabilities =
-        CaptureCapabilities { independent_pointer_keyboard_grab: true, edge_barriers: false };
+        CaptureCapabilities { independent_pointer_keyboard_grab: true, edge_portal_capture: false };
 
     /// 打开指定设备路径；若 `only_paths` 为空则自动发现全部物理键鼠。
     pub fn open(only_paths: &[PathBuf]) -> Result<Self, PlatformError> {
@@ -99,8 +99,8 @@ impl EdgeInputCapture for LinuxFallbackCapture {
         Ok(())
     }
 
-    fn update_barriers(&mut self, _segments: &[BarrierSegment]) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported("Linux evdev fallback cannot register OS edge barriers"))
+    fn update_edge_portals(&mut self, _segments: &[EdgePortalSegment]) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported("Linux evdev fallback cannot register OS edge portals"))
     }
 
     fn release_to_local(&mut self, _screen_id: &ScreenId, _x: i32, _y: i32) -> Result<(), PlatformError> {
@@ -272,7 +272,7 @@ mod tests {
     fn fallback_capture_capabilities_mark_limitations() {
         assert_eq!(
             LinuxFallbackCapture::CAPABILITIES,
-            CaptureCapabilities { independent_pointer_keyboard_grab: true, edge_barriers: false }
+            CaptureCapabilities { independent_pointer_keyboard_grab: true, edge_portal_capture: false }
         );
     }
 }

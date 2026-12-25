@@ -8,10 +8,16 @@ use kvm_transport::InMemoryDiscoveryHub;
 use sim_harness::SimNode;
 
 const HTML_ASSET: (&str, &str) = ("/", "text/html; charset=utf-8");
-const CSS_ASSET: (&str, &str) = ("/styles.css", "text/css; charset=utf-8");
-const JS_ASSETS: [(&str, &str); 3] = [
+const CSS_ASSETS: [(&str, &str); 2] =
+    [("/styles.css", "text/css; charset=utf-8"), ("/components.css", "text/css; charset=utf-8")];
+const JS_ASSETS: [(&str, &str); 8] = [
     ("/app.js", "application/javascript; charset=utf-8"),
+    ("/state.js", "application/javascript; charset=utf-8"),
+    ("/panels.js", "application/javascript; charset=utf-8"),
+    ("/modals.js", "application/javascript; charset=utf-8"),
+    ("/actions.js", "application/javascript; charset=utf-8"),
     ("/canvas.js", "application/javascript; charset=utf-8"),
+    ("/canvas_geom.js", "application/javascript; charset=utf-8"),
     ("/api.js", "application/javascript; charset=utf-8"),
 ];
 
@@ -32,6 +38,11 @@ fn assert_security_headers(resp: &HttpResponse, path: &str) {
     assert!(csp.contains("default-src 'self'"), "{path} CSP must be strict self-only, got {csp:?}");
 }
 
+fn assert_asset_line_limit(path: &str, body: &str) {
+    let lines = body.lines().count();
+    assert!(lines <= 500, "ADR-0004 caps UI assets at 500 lines: {path} has {lines} lines");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn embedded_control_ui_assets_are_served_with_locked_headers() {
     let hub = InMemoryDiscoveryHub::new();
@@ -42,13 +53,18 @@ async fn embedded_control_ui_assets_are_served_with_locked_headers() {
     assert_eq!(index.headers.get("content-type").map(String::as_str), Some(HTML_ASSET.1));
     assert_security_headers(&index, "/");
     assert!(index.body.contains("EdgeKVM"), "index must be the real control UI");
+    for linked in ["href=\"/styles.css\"", "href=\"/components.css\"", "src=\"/app.js\""] {
+        assert!(index.body.contains(linked), "index.html must reference split asset {linked}");
+    }
     let index_alias = fetch_ok(&node, &server, "/index.html").await;
     assert_eq!(index_alias.body, index.body, "/index.html must serve the same embedded document");
 
-    let css = fetch_ok(&node, &server, CSS_ASSET.0).await;
-    assert_eq!(css.headers.get("content-type").map(String::as_str), Some(CSS_ASSET.1));
-    assert_security_headers(&css, CSS_ASSET.0);
-    assert!(!css.body.trim().is_empty());
+    for (path, content_type) in CSS_ASSETS {
+        let css = fetch_ok(&node, &server, path).await;
+        assert_eq!(css.headers.get("content-type").map(String::as_str), Some(content_type), "MIME for {path}");
+        assert_security_headers(&css, path);
+        assert!(!css.body.trim().is_empty(), "{path} must not be empty");
+    }
 
     for (path, content_type) in JS_ASSETS {
         let js = fetch_ok(&node, &server, path).await;
@@ -71,14 +87,23 @@ async fn embedded_control_ui_obeys_visual_glossary_routes_and_modal_focus_audit(
     let node = SimNode::spawn(&hub, "ui-audit", "UI-Audit").await;
     let server = start_control(&node).await;
 
-    let html = fetch_ok(&node, &server, "/").await.body;
-    let css = fetch_ok(&node, &server, "/styles.css").await.body;
+    let html = fetch_ok(&node, &server, HTML_ASSET.0).await.body;
+    assert_asset_line_limit("/", &html);
+    let mut css_all = String::new();
+    for (path, _) in CSS_ASSETS {
+        let body = fetch_ok(&node, &server, path).await.body;
+        assert_asset_line_limit(path, &body);
+        css_all.push_str(&body);
+        css_all.push('\n');
+    }
     let mut js_all = String::new();
     for (path, _) in JS_ASSETS {
-        js_all.push_str(&fetch_ok(&node, &server, path).await.body);
+        let body = fetch_ok(&node, &server, path).await.body;
+        assert_asset_line_limit(path, &body);
+        js_all.push_str(&body);
         js_all.push('\n');
     }
-    let combined = format!("{html}\n{css}\n{js_all}");
+    let combined = format!("{html}\n{css_all}\n{js_all}");
     let combined_lower = combined.to_ascii_lowercase();
 
     // 1) 视觉规范：零光晕/发光/模糊/渐变/呼吸动画，圆角仅允许 0–3px。
@@ -99,23 +124,54 @@ async fn embedded_control_ui_obeys_visual_glossary_routes_and_modal_focus_audit(
     for bad_inline in ["style=", "<style"] {
         assert!(!html.to_ascii_lowercase().contains(bad_inline), "CSP self-only UI must not use inline {bad_inline:?}");
     }
-    assert_no_large_border_radius(&css);
-    for token in ["#111214", "#181a1d", "#202327", "#2b2f36", "#d4d7dc", "#8b919a"] {
-        assert!(css.contains(token), "palette token {token} must be defined in styles.css");
+    assert_no_large_border_radius(&css_all);
+    for token in ["#111214", "#181a1d", "#202327", "#2b2f36", "#3a3f48", "#d4d7dc", "#8b919a"] {
+        assert!(css_all.contains(token), "palette token {token} must be defined in styles.css");
     }
+    assert!(css_all.contains("--line: #2b2f36;"), "--line must keep its subtle gray-black token");
+    assert!(css_all.contains("--line-strong: #3a3f48;"), "--line-strong must be distinct from --line");
+    assert!(
+        js_all.contains("line: '#2b2f36'") && js_all.contains("lineStrong: '#3a3f48'"),
+        "canvas.js colors must stay in sync with --line / --line-strong"
+    );
+    assert!(
+        !js_all.contains("device.online ? COLORS.panel : COLORS.panel"),
+        "offline devices must not reuse the online panel fill"
+    );
+    assert!(
+        js_all.contains("device.online ? COLORS.panel : COLORS.bg"),
+        "offline devices must render with a subtly distinct darker fill"
+    );
     for semantic in ["#22c55e", "#3b82f6", "#eab308", "#ef4444"] {
-        assert!(css.contains(semantic), "semantic status color {semantic} must be defined in styles.css");
+        assert!(css_all.contains(semantic), "semantic status color {semantic} must be defined in styles.css");
     }
-    let allowed_colors =
-        ["#111214", "#181a1d", "#202327", "#2b2f36", "#d4d7dc", "#8b919a", "#22c55e", "#3b82f6", "#eab308", "#ef4444"];
+    let allowed_colors = [
+        "#111214", "#181a1d", "#202327", "#2b2f36", "#3a3f48", "#d4d7dc", "#8b919a", "#22c55e", "#3b82f6", "#eab308",
+        "#ef4444",
+    ];
     for color in extract_hex_colors(&combined) {
         assert!(allowed_colors.contains(&color.as_str()), "UI must use locked palette color, found {color}");
     }
 
     // 2) 术语红线：严格对齐 GLOSSARY.md，禁用词不得出现在界面资源中。
-    let forbidden_terms = ["主机", "客户端", "服务端", "节点", "拓扑图", "边界门", "集群", "主从组", "mesh"];
+    let forbidden_terms = [
+        "主机",
+        "客户端",
+        "服务端",
+        "节点",
+        "拓扑图",
+        "边界门",
+        "集群",
+        "主从组",
+        "显示器",
+        "mesh",
+        "topology",
+        "host",
+        "client",
+        "barrier",
+    ];
     for term in forbidden_terms {
-        assert!(!combined_lower.contains(term), "forbidden glossary term {term:?} found in embedded UI");
+        assert!(!contains_term(&combined_lower, term), "forbidden glossary term {term:?} found in embedded UI");
     }
     let canonical_terms = [
         "设备",
@@ -135,7 +191,7 @@ async fn embedded_control_ui_obeys_visual_glossary_routes_and_modal_focus_audit(
         assert!(combined.contains(term), "canonical glossary term {term:?} must be used in UI copy");
     }
 
-    // 3) 必备控件与接口路由。
+    // 3) 必备控件、行为与接口路由。
     let required_routes = [
         "/api/state",
         "/api/events",
@@ -151,6 +207,16 @@ async fn embedded_control_ui_obeys_visual_glossary_routes_and_modal_focus_audit(
     for route in required_routes {
         assert!(js_all.contains(route), "control UI JS must call control API route {route}");
     }
+    assert!(
+        js_all.contains("capture_capabilities") && js_all.contains("limitation_notice"),
+        "control UI must surface capture_capabilities.limitation_notice"
+    );
+    assert!(
+        js_all.contains("ClipboardSkipped") && js_all.contains("ClipboardRejected"),
+        "control UI must subscribe to both ClipboardSkipped and ClipboardRejected daemon events"
+    );
+    assert!(js_all.contains("clipboard_max_bytes"), "control UI must bind clipboard size limit to clipboard_max_bytes");
+    assert!(js_all.contains("autoScanDone"), "initial auto-scan must be guarded to run once per connection session");
     let required_copy = [
         "扫描附近设备",
         "添加设备",
@@ -166,6 +232,8 @@ async fn embedded_control_ui_obeys_visual_glossary_routes_and_modal_focus_audit(
         "快捷键切焦移动鼠标",
         "拒绝",
         "退出信任设备群",
+        "输入捕获限制提示",
+        "文本剪贴板上限（MB）",
         "本机防火墙可能阻止发现，请放行专用网络上的 EdgeKVM 端口",
         "edgekvm firewall --print",
     ];
@@ -217,6 +285,30 @@ fn assert_no_large_border_radius(css: &str) {
     }
 }
 
+fn contains_term(text_lower: &str, term: &str) -> bool {
+    if !term.is_ascii() {
+        return text_lower.contains(term);
+    }
+    let needle = term.to_ascii_lowercase();
+    let bytes = text_lower.as_bytes();
+    let mut from = 0;
+    while let Some(rel) = text_lower[from..].find(&needle) {
+        let start = from + rel;
+        let end = start + needle.len();
+        let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+fn is_word_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
 fn extract_hex_colors(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut colors = Vec::new();
@@ -237,7 +329,7 @@ fn extract_hex_colors(text: &str) -> Vec<String> {
 }
 
 #[test]
-fn browser_launch_spec_covers_linux_windows_and_macos() {
+fn browser_launch_spec_covers_linux_and_windows() {
     let url = "http://127.0.0.1:24801/#token=abc";
     let (linux_prog, linux_args) = kvm_daemon::browser::browser_launch_spec("linux", url);
     assert_eq!(linux_prog, "xdg-open");
@@ -246,8 +338,4 @@ fn browser_launch_spec_covers_linux_windows_and_macos() {
     let (win_prog, win_args) = kvm_daemon::browser::browser_launch_spec("windows", url);
     assert_eq!(win_prog, "cmd");
     assert_eq!(win_args, vec!["/C".to_string(), "start".to_string(), String::new(), url.to_string()]);
-
-    let (mac_prog, mac_args) = kvm_daemon::browser::browser_launch_spec("macos", url);
-    assert_eq!(mac_prog, "open");
-    assert_eq!(mac_args, vec![url.to_string()]);
 }

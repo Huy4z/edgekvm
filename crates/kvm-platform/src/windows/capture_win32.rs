@@ -22,8 +22,8 @@ use super::capture_hooks::{
     install_runtime, keyboard_hook_proc, mouse_hook_proc,
 };
 use super::display_win32::enumerate_physical_screens;
-use super::geometry;
-use crate::{BarrierSegment, CaptureCapabilities, CaptureEvent, EdgeInputCapture, GrabMask, PlatformError};
+use super::geometry::{self, PhysicalScreen};
+use crate::{CaptureCapabilities, CaptureEvent, EdgeInputCapture, EdgePortalSegment, GrabMask, PlatformError};
 
 const WINDOW_CLASS_NAME: &str = "EdgeKVMInputCaptureWindow";
 
@@ -153,16 +153,18 @@ fn run_capture_thread(shared: Arc<CaptureShared>, ready_tx: std::sync::mpsc::Sen
 pub struct WindowsEdgeCapture {
     rx: UnboundedReceiver<CaptureEvent>,
     shared: Arc<CaptureShared>,
+    physical_screens: Vec<PhysicalScreen>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl WindowsEdgeCapture {
     pub fn open() -> Result<Self, PlatformError> {
+        let physical_screens = enumerate_physical_screens().unwrap_or_default();
         let (events, rx) = unbounded_channel();
         let shared = Arc::new(CaptureShared {
             pointer_grabbed: AtomicBool::new(false),
             keyboard_grabbed: AtomicBool::new(false),
-            barriers: Mutex::new(Vec::new()),
+            edge_portals: Mutex::new(Vec::new()),
             events,
             hwnd: AtomicIsize::new(0),
         });
@@ -183,7 +185,7 @@ impl WindowsEdgeCapture {
                 return Err(PlatformError::Closed);
             }
         }
-        Ok(Self { rx, shared, thread: Some(thread) })
+        Ok(Self { rx, shared, physical_screens, thread: Some(thread) })
     }
 }
 
@@ -202,9 +204,17 @@ impl EdgeInputCapture for WindowsEdgeCapture {
         Ok(())
     }
 
-    fn update_barriers(&mut self, segments: &[BarrierSegment]) -> Result<(), PlatformError> {
-        let mut barriers = self.shared.barriers.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        *barriers = segments.to_vec();
+    fn update_edge_portals(&mut self, segments: &[EdgePortalSegment]) -> Result<(), PlatformError> {
+        if let Ok(screens) = enumerate_physical_screens() {
+            self.physical_screens = screens;
+        }
+        let physical = if self.physical_screens.is_empty() {
+            segments.to_vec()
+        } else {
+            geometry::logical_edge_portals_to_physical(&self.physical_screens, segments)
+        };
+        let mut portals = self.shared.edge_portals.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *portals = physical;
         Ok(())
     }
 

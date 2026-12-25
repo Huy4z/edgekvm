@@ -30,25 +30,25 @@ impl GrabMask {
     }
 }
 
-/// 平台捕获层自报能力，便于上层识别 Linux 兜底路径的限制。
+/// 平台捕获层自报能力，便于上层识别不同平台后端的限制。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CaptureCapabilities {
     /// 是否支持鼠标与键盘分别开启/关闭抓取。
     pub independent_pointer_keyboard_grab: bool,
-    /// 是否支持向操作系统注册外轮廓边缘屏障并收到共享边跨越事件。
-    pub edge_barriers: bool,
+    /// 是否支持向操作系统注册外轮廓共享边触发区并收到共享边跨越事件。
+    pub edge_portal_capture: bool,
 }
 
 impl CaptureCapabilities {
     /// Wayland/Windows 等完整实现的目标能力。
-    pub const FULL: Self = Self { independent_pointer_keyboard_grab: true, edge_barriers: true };
+    pub const FULL: Self = Self { independent_pointer_keyboard_grab: true, edge_portal_capture: true };
 }
 
-/// 注册给操作系统的外轮廓边缘屏障线段。
+/// 注册给操作系统的外轮廓共享边线段。
 ///
-/// 坐标沿用平台层原生坐标系（见 ADR-0002），同一设备内部屏幕接缝永不注册屏障。
+/// 坐标沿用平台层原生坐标系（见 ADR-0002），同一设备内部屏幕接缝永不注册共享边。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BarrierSegment {
+pub struct EdgePortalSegment {
     /// 对应 `kvm-layout` 共享边标识（`SharedEdge::id`）。
     pub edge_id: String,
     pub screen_id: ScreenId,
@@ -59,8 +59,8 @@ pub struct BarrierSegment {
     pub y2: i32,
 }
 
-impl BarrierSegment {
-    /// 从 `kvm-layout` 外轮廓线段构造屏障，并附带对应共享边标识。
+impl EdgePortalSegment {
+    /// 从 `kvm-layout` 外轮廓线段构造共享边注册段，并附带对应共享边标识。
     pub fn from_contour(edge_id: impl Into<String>, segment: &ContourSegment) -> Self {
         Self {
             edge_id: edge_id.into(),
@@ -113,8 +113,8 @@ pub trait EdgeInputCapture: Send {
     /// 分别设置鼠标与键盘的独占抓取掩码。
     fn set_grab_mask(&mut self, mask: GrabMask) -> Result<(), PlatformError>;
 
-    /// 注册/更新当前设备外轮廓上的共享边屏障线段。
-    fn update_barriers(&mut self, segments: &[BarrierSegment]) -> Result<(), PlatformError>;
+    /// 注册/更新当前设备外轮廓上的共享边线段。
+    fn update_edge_portals(&mut self, segments: &[EdgePortalSegment]) -> Result<(), PlatformError>;
 
     /// 把光标归还到本机指定屏幕，并带向屏内偏移避免立刻回弹。
     fn release_to_local(&mut self, screen_id: &ScreenId, x: i32, y: i32) -> Result<(), PlatformError>;
@@ -165,7 +165,7 @@ mod tests {
     }
 
     #[test]
-    fn barrier_segment_converts_from_layout_outer_contour() {
+    fn edge_portal_segment_converts_from_layout_outer_contour() {
         let segment = ContourSegment {
             screen_id: ScreenId::from("top"),
             side: EdgeSide::Bottom,
@@ -176,10 +176,10 @@ mod tests {
             y2: 120,
             length: 108,
         };
-        let barrier = BarrierSegment::from_contour("edge-42", &segment);
-        assert_eq!(barrier.edge_id, "edge-42");
-        assert_eq!(barrier.screen_id, ScreenId::from("top"));
-        assert_eq!(barrier.side, EdgeSide::Bottom);
-        assert_eq!((barrier.x1, barrier.y1, barrier.x2, barrier.y2), (74, 120, 182, 120));
+        let portal = EdgePortalSegment::from_contour("edge-42", &segment);
+        assert_eq!(portal.edge_id, "edge-42");
+        assert_eq!(portal.screen_id, ScreenId::from("top"));
+        assert_eq!(portal.side, EdgeSide::Bottom);
+        assert_eq!((portal.x1, portal.y1, portal.x2, portal.y2), (74, 120, 182, 120));
     }
 }

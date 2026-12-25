@@ -105,6 +105,21 @@ async fn control_api_requires_valid_token_for_reads_writes_and_sse() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn control_url_brackets_ipv6_loopback_address() {
+    let hub = InMemoryDiscoveryHub::new();
+    let node = SimNode::spawn(&hub, "ctrl-ipv6-url", "IPv6-Node").await;
+    let server = kvm_daemon::ControlServer::start(node.handle.clone(), "[::1]:0")
+        .await
+        .expect("control server should bind IPv6 loopback");
+    let addr = server.local_addr();
+    assert!(addr.is_ipv6() && addr.ip().is_loopback(), "expected IPv6 loopback, got {addr}");
+    assert_eq!(server.control_url(), format!("http://[::1]:{}/#token={}", addr.port(), server.token()));
+
+    server.shutdown().await;
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rejects_cross_origin_and_bad_host_even_with_valid_token() {
     let hub = InMemoryDiscoveryHub::new();
     let node = SimNode::spawn(&hub, "ctrl-origin", "Origin-Node").await;

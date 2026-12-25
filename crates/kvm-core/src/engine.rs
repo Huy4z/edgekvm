@@ -1,9 +1,10 @@
 //! 信任设备群无 IO 核心状态机（`PeerGroupEngine`）：构造、开关、正交路由、快捷键与逃生热键。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use kvm_event::InputEvent;
+use kvm_event::keycode::{KEY_1, KEY_LEFTALT};
 use kvm_layout::{DisplayGroup, LayoutConfig, Workspace};
 use kvm_proto::{ControlChannel, DeviceId, EdgeSide, RevokeReason, ScreenId};
 
@@ -39,6 +40,8 @@ pub struct PeerGroupEngine {
     pub(crate) incoming_pointer_cursor: Option<IncomingPointerCursor>,
     pub(crate) incoming_focused_screen: Option<ScreenId>,
     pub(crate) pending_focus_switch: Option<(DeviceId, ScreenId)>,
+    pub(crate) suppressed_shortcut_keys: BTreeSet<u16>,
+    pub(crate) edge_buffer_last_hit: Option<Instant>,
     pub(crate) next_serial: u32,
     pub(crate) next_seq: u32,
 }
@@ -88,6 +91,8 @@ impl PeerGroupEngine {
             incoming_pointer_cursor: None,
             incoming_focused_screen: None,
             pending_focus_switch: None,
+            suppressed_shortcut_keys: BTreeSet::new(),
+            edge_buffer_last_hit: None,
             next_serial: 0,
             next_seq: 0,
         }
@@ -167,21 +172,25 @@ impl PeerGroupEngine {
     pub fn set_local_pointer_xy(&mut self, x: i32, y: i32) {
         self.routing.pointer_xy = (x, y);
         self.routing.clear_edge_buffer();
+        self.edge_buffer_last_hit = None;
     }
 
     pub fn set_focus_locked(&mut self, locked: bool) {
         self.routing.focus_locked = locked;
         self.routing.clear_edge_buffer();
+        self.edge_buffer_last_hit = None;
     }
 
     pub fn set_edge_buffer(&mut self, enabled: bool) {
         self.routing.edge_buffer = enabled;
         self.routing.clear_edge_buffer();
+        self.edge_buffer_last_hit = None;
     }
 
     pub fn set_edge_buffer_threshold(&mut self, threshold: i32) {
         self.routing.edge_buffer_threshold = threshold.max(1);
         self.routing.clear_edge_buffer();
+        self.edge_buffer_last_hit = None;
     }
 
     pub fn set_shortcut_move_cursor(&mut self, enabled: bool) {
@@ -196,6 +205,7 @@ impl PeerGroupEngine {
     pub fn set_focus_mode(&mut self, mode: FocusMode, now: Instant) -> Vec<CoreAction> {
         self.routing.focus_mode = mode;
         self.routing.clear_edge_buffer();
+        self.edge_buffer_last_hit = None;
         let mut out = Vec::new();
         if mode == FocusMode::Follow {
             let target_dev = self.routing.pointer_device;
@@ -226,8 +236,27 @@ impl PeerGroupEngine {
         out
     }
 
+    /// 返回 `LeftAlt + 1..9` 快捷键使用的稳定设备序号列表：本机固定为 `1`（下标 0），其余按 `DeviceId` 升序。
+    pub fn shortcut_device_order(&self) -> Vec<DeviceId> {
+        let mut order = vec![self.local_device];
+        let mut others: Vec<DeviceId> =
+            self.workspace().groups().map(|g| g.device_id).filter(|d| *d != self.local_device).collect();
+        others.sort_by_key(|d| d.0);
+        order.extend(others);
+        order
+    }
+
     /// 快捷键直切焦点屏幕到指定设备（支持悬空无共享边设备，遵守 `shortcut_move_cursor`）。
     pub fn switch_focus_to_device(&mut self, target_device: DeviceId, now: Instant) -> Vec<CoreAction> {
+        self.switch_focus_to_device_inner(target_device, false, now)
+    }
+
+    pub(crate) fn switch_focus_to_device_inner(
+        &mut self,
+        target_device: DeviceId,
+        force_immediate: bool,
+        now: Instant,
+    ) -> Vec<CoreAction> {
         if target_device != self.local_device
             && (!self.switches.can_share_outbound() || !self.is_peer_connected(&target_device))
         {
@@ -239,7 +268,13 @@ impl PeerGroupEngine {
 
         let mut out = Vec::new();
         self.routing.clear_edge_buffer();
-        self.request_focus_switch(target_device, target_screen.clone(), now, &mut out);
+        self.edge_buffer_last_hit = None;
+        if force_immediate {
+            self.pending_focus_switch = None;
+            self.apply_focus_switch(target_device, target_screen.clone(), now, &mut out);
+        } else {
+            self.request_focus_switch(target_device, target_screen.clone(), now, &mut out);
+        }
 
         let move_cursor = self.routing.focus_mode == FocusMode::Follow || self.routing.shortcut_move_cursor;
         if move_cursor && !self.held.has_held_buttons() {
@@ -261,7 +296,9 @@ impl PeerGroupEngine {
     pub fn emergency_escape(&mut self, now: Instant) -> Vec<CoreAction> {
         let mut out = Vec::new();
         self.routing.clear_edge_buffer();
+        self.edge_buffer_last_hit = None;
         self.pending_focus_switch = None;
+        self.suppressed_shortcut_keys.clear();
         self.held.clear();
 
         self.release_outbound_pointer(true, now, &mut out);
@@ -304,6 +341,27 @@ impl PeerGroupEngine {
         let mut out = Vec::new();
         if is_active_physical_input(&event) {
             self.reclaim_all_incoming_leases(&mut out);
+        }
+
+        if let InputEvent::Key { code, pressed } = event {
+            if !pressed && self.suppressed_shortcut_keys.remove(&code) {
+                self.try_complete_pending_focus(now, &mut out);
+                self.sync_grab_mask(&mut out);
+                return out;
+            }
+            if pressed
+                && let Some(idx) = shortcut_digit_index(code)
+                && self.held.held_keys().len() == 2
+                && self.held.held_keys().contains(&KEY_LEFTALT)
+            {
+                self.suppressed_shortcut_keys.insert(code);
+                let order = self.shortcut_device_order();
+                if let Some(&target) = order.get(idx) {
+                    out.extend(self.switch_focus_to_device_inner(target, true, now));
+                }
+                self.sync_grab_mask(&mut out);
+                return out;
+            }
         }
 
         if !self.switches.can_share_outbound() {
@@ -408,6 +466,11 @@ impl PeerGroupEngine {
             }
         }
     }
+}
+
+const fn shortcut_digit_index(code: u16) -> Option<usize> {
+    const KEY_9: u16 = KEY_1 + 8;
+    if code >= KEY_1 && code <= KEY_9 { Some((code - KEY_1) as usize) } else { None }
 }
 
 const fn is_active_physical_input(ev: &InputEvent) -> bool {

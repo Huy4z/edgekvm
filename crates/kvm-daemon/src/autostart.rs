@@ -21,7 +21,7 @@ pub use windows_impl::{
 
 pub const DESKTOP_ENTRY_NAME: &str = "edgekvm.desktop";
 pub const SYSTEMD_UNIT_NAME: &str = "edgekvm.service";
-pub const AUTOSTART_ARGS: &[&str] = &["run"];
+pub const AUTOSTART_ARGS: &[&str] = &["run", "--no-open-ui"];
 
 /// 卸载 `--purge-identity` 时清理的本机状态文件（均位于 `config_dir` 下）。
 pub const LOCAL_STATE_FILES: &[&str] =
@@ -55,12 +55,15 @@ pub struct AutostartPaths {
 
 impl AutostartPaths {
     pub fn from_env(config_dir: impl Into<PathBuf>, executable: impl Into<PathBuf>) -> Result<Self> {
+        let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .context("HOME/USERPROFILE environment variable is not set")?;
-        let xdg = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from);
+            .or_else(|| {
+                crate::config::default_config_dir_from_env().ok().and_then(|p| p.parent().map(Path::to_path_buf))
+            })
+            .context("HOME/USERPROFILE/APPDATA environment variable is not set")?;
         Ok(Self::for_os(current_os(), executable, home, xdg, config_dir))
     }
 
@@ -93,6 +96,10 @@ impl AutostartPaths {
 
     pub fn linux_systemd_unit_path(&self) -> PathBuf {
         self.xdg_base().join("systemd").join("user").join(SYSTEMD_UNIT_NAME)
+    }
+
+    pub fn linux_systemd_wants_link_path(&self) -> PathBuf {
+        self.xdg_base().join("systemd").join("user").join("default.target.wants").join(SYSTEMD_UNIT_NAME)
     }
 }
 
@@ -245,11 +252,25 @@ fn write_autostart_file(path: &Path, contents: &str) -> Result<()> {
 }
 
 fn remove_if_exists(path: &Path) -> Result<bool> {
-    if !path.exists() {
+    if fs::symlink_metadata(path).is_err() {
         return Ok(false);
     }
     fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
     Ok(true)
+}
+
+fn enable_systemd_wants_link(link_path: &Path) -> Result<()> {
+    if let Some(parent) = link_path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create systemd wants dir {}", parent.display()))?;
+    }
+    let _ = remove_if_exists(link_path)?;
+    #[cfg(unix)]
+    {
+        let target = format!("../{SYSTEMD_UNIT_NAME}");
+        std::os::unix::fs::symlink(&target, link_path)
+            .with_context(|| format!("create systemd enable symlink {}", link_path.display()))?;
+    }
+    Ok(())
 }
 
 fn linux_install(paths: &AutostartPaths, options: &InstallOptions) -> Result<InstallOutcome> {
@@ -260,17 +281,20 @@ fn linux_install(paths: &AutostartPaths, options: &InstallOptions) -> Result<Ins
     }
     let desktop_path = paths.linux_desktop_entry_path();
     let unit_path = paths.linux_systemd_unit_path();
+    let wants_link = paths.linux_systemd_wants_link_path();
     if options.systemd {
         write_autostart_file(&unit_path, &build_linux_systemd_unit(&paths.executable))?;
+        enable_systemd_wants_link(&wants_link)?;
         let _ = remove_if_exists(&desktop_path)?;
         Ok(InstallOutcome {
             os: AutostartOs::Linux,
             elevated: false,
-            targets: vec![unit_path.clone()],
+            targets: vec![unit_path.clone(), wants_link],
             message: format!("已安装当前用户 systemd --user 自启: {}", unit_path.display()),
         })
     } else {
         write_autostart_file(&desktop_path, &build_linux_desktop_entry(&paths.executable))?;
+        let _ = remove_if_exists(&wants_link)?;
         let _ = remove_if_exists(&unit_path)?;
         Ok(InstallOutcome {
             os: AutostartOs::Linux,
@@ -348,7 +372,11 @@ pub fn uninstall_autostart(paths: &AutostartPaths, options: &UninstallOptions) -
     };
     match paths.os {
         AutostartOs::Linux => {
-            for path in [paths.linux_desktop_entry_path(), paths.linux_systemd_unit_path()] {
+            for path in [
+                paths.linux_desktop_entry_path(),
+                paths.linux_systemd_wants_link_path(),
+                paths.linux_systemd_unit_path(),
+            ] {
                 if remove_if_exists(&path)? {
                     report.removed_autostart.push(path);
                 }

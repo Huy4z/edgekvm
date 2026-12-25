@@ -4,11 +4,11 @@
 //! - [`LinuxFallbackCapture`] 实现 [`EdgeInputCapture`]，支持复合键鼠设备在只抓鼠标或
 //!   只抓键盘时把未抓取通道回注本机，并保留不可关闭的 `左Ctrl + 左Alt + 退格键` 逃生热键；
 //! - [`LinuxFallbackInjector`] 实现 [`InputInjector`]，通过 `uinput` 注入并支持全量松键；
-//! - [`LinuxFallbackDisplayGroup`] 提供基础单屏占位实现，等待后续 Wayland 后端叠加；
+//! - [`LinuxFallbackDisplayGroup`] 提供基础单屏占位实现（无桌面环境时使用；GNOME Wayland 走独立的 `wayland::display::WaylandDisplayGroup`）；
 //! - [`LinuxFallbackClipboard`] 明确上报纯文本剪贴板暂不支持。
 //!
 //! `evdev` 只能看到相对位移，无法得知桌面光标位置与真实多屏排布，因此兜底路径不支持
-//! 操作系统边缘屏障（`capabilities().edge_barriers == false`）。
+//! 操作系统共享边触发区（`capabilities().edge_portal_capture == false`）。
 
 use std::future::pending;
 
@@ -42,8 +42,8 @@ const UINPUT_HINT: &str = "ensure `/dev/uinput` is readable/writable (e.g. udev 
 
 /// 基础本机屏组占位实现：`evdev` 路径读不到桌面真实多屏排布。
 ///
-/// 后续 Wayland 后端（#20）可在此之上叠加真实本机屏组读取；当前返回一块
-/// 1920×1080 逻辑单屏，永不上报变更。
+/// 在无桌面门户的纯 `evdev` 兜底路径下返回一块 1920×1080 逻辑单屏，永不上报变更；
+/// GNOME Wayland 会话直接走独立的 `wayland::display::WaylandDisplayGroup`。
 #[derive(Debug, Clone)]
 pub struct LinuxFallbackDisplayGroup {
     group: DisplayGroup,
@@ -111,7 +111,7 @@ impl TextClipboard for LinuxFallbackClipboard {
     }
 
     async fn next_change(&mut self) -> Result<ClipboardChange, PlatformError> {
-        Err(PlatformError::Unsupported(CLIPBOARD_UNSUPPORTED))
+        pending::<Result<ClipboardChange, PlatformError>>().await
     }
 }
 
@@ -131,18 +131,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fallback_clipboard_reports_unsupported_cleanly() {
+    async fn fallback_clipboard_reports_unsupported_cleanly_without_spinning() {
         let mut clipboard = LinuxFallbackClipboard::open();
         assert!(matches!(clipboard.read_text().await, Err(PlatformError::Unsupported(_))));
         assert!(matches!(clipboard.write_text("x").await, Err(PlatformError::Unsupported(_))));
-        assert!(matches!(clipboard.next_change().await, Err(PlatformError::Unsupported(_))));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), clipboard.next_change()).await.is_err(),
+            "next_change must pend instead of returning Err immediately and busy-spinning select! loops"
+        );
     }
 
     #[test]
-    fn fallback_capture_reports_independent_masks_without_edge_barriers() {
+    fn fallback_capture_reports_independent_masks_without_edge_portal_capture() {
         assert_eq!(
             LinuxFallbackCapture::CAPABILITIES,
-            CaptureCapabilities { independent_pointer_keyboard_grab: true, edge_barriers: false }
+            CaptureCapabilities { independent_pointer_keyboard_grab: true, edge_portal_capture: false }
         );
         assert_ne!(LinuxFallbackCapture::CAPABILITIES, CaptureCapabilities::FULL);
     }

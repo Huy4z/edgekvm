@@ -21,7 +21,7 @@ use crate::linux_fallback::{
     LinuxFallbackCapture, LinuxFallbackClipboard, LinuxFallbackDisplayGroup, LinuxFallbackInjector,
 };
 use crate::{
-    BarrierSegment, CaptureCapabilities, CaptureEvent, ClipboardChange, DisplayGroupProvider, EdgeInputCapture,
+    CaptureCapabilities, CaptureEvent, ClipboardChange, DisplayGroupProvider, EdgeInputCapture, EdgePortalSegment,
     GrabMask, InputInjector, PlatformError, TextClipboard,
 };
 
@@ -201,10 +201,10 @@ impl EdgeInputCapture for LinuxEdgeCapture {
         }
     }
 
-    fn update_barriers(&mut self, segments: &[BarrierSegment]) -> Result<(), PlatformError> {
+    fn update_edge_portals(&mut self, segments: &[EdgePortalSegment]) -> Result<(), PlatformError> {
         match self {
-            Self::Wayland(capture) => capture.update_barriers(segments),
-            Self::Fallback(capture) => capture.update_barriers(segments),
+            Self::Wayland(capture) => capture.update_edge_portals(segments),
+            Self::Fallback(capture) => capture.update_edge_portals(segments),
         }
     }
 
@@ -321,7 +321,12 @@ async fn open_wayland(
     let client = PortalClient::connect().await?;
     let display = WaylandDisplayGroup::open_with_connection(client.connection().clone(), config.device_id, 1).await?;
     let session = RemoteDesktopSession::open(&session_config).await?;
-    let injector = WaylandInjector::open_with_session(session.clone(), DEFAULT_INJECT_QUEUE_CAPACITY).await?;
+    let injector = WaylandInjector::open_with_session_and_group(
+        session.clone(),
+        Some(display.shared_group()),
+        DEFAULT_INJECT_QUEUE_CAPACITY,
+    )
+    .await?;
     let clipboard = match WaylandClipboard::open(session.clone(), session_config.max_clipboard_bytes).await {
         Ok(clipboard) => LinuxTextClipboard::Wayland(Box::new(clipboard)),
         Err(err) => {

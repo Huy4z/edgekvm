@@ -237,7 +237,7 @@ fn subtract_intervals(start: i32, end: i32, occluded: &[(i32, i32)]) -> Vec<(i32
 /// 计算单台设备外轮廓上未被同设备其他屏幕遮挡的边框线段（设备本地坐标）。
 ///
 /// 单台设备内部屏幕之间的内接缝会被扣除，只保留真实外轮廓；
-/// 平台层可直接用这些线段注册操作系统边缘屏障。
+/// 平台层可直接用这些线段注册操作系统共享边触发区。
 pub fn outer_contour_segments(group: &DisplayGroup) -> Vec<ContourSegment> {
     outer_contour_segments_at(group, 0, 0)
 }

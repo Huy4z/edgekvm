@@ -75,6 +75,12 @@ pub struct Identity {
     pub fingerprint: Fingerprint,
 }
 
+impl Clone for Identity {
+    fn clone(&self) -> Self {
+        Self { cert: self.cert.clone(), key: self.key.clone_key(), fingerprint: self.fingerprint }
+    }
+}
+
 const CERT_FILE: &str = "cert.pem";
 const KEY_FILE: &str = "key.pem";
 

@@ -62,7 +62,7 @@ cargo build --release
 也可直接运行仓库内模板（均只作用于专用网络/私网网段）：
 
 - Linux ufw：`scripts/firewall/linux-ufw.sh`（默认仅允许 `10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`，可传自定义私网段）
-- Linux firewalld：`scripts/firewall/linux-firewalld.sh`（仅修改 `home`/私有 zone，默认 `--zone=home`）
+- Linux firewalld：`scripts/firewall/linux-firewalld.sh`（默认 `--zone=home`，显式拒绝 `public`、`external`、`dmz` 等暴露 zone）
 - Windows PowerShell：`scripts/firewall/windows-private-firewall.ps1`（`New-NetFirewallRule` 严格限定 `-Profile Private` 且 `-RemoteAddress LocalSubnet`）
 
 **控制界面**扫描自检失败时会提示本机防火墙可能阻止发现，并指向专用网络放行规则与 `edgekvm firewall --print`。
@@ -95,7 +95,7 @@ echo 'KERNEL=="uinput", GROUP="input", MODE="0660"' | sudo tee /etc/udev/rules.d
 sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
 ```
 
-兜底路径支持快捷键切屏、键鼠分流与逃生热键，但不支持操作系统边缘屏障与**文本剪贴板**（会明确上报不支持，不会静默卡死）。
+兜底路径支持快捷键切屏、键鼠分流与逃生热键，但不支持操作系统**共享边捕获**与**文本剪贴板**（会明确上报不支持，不会静默卡死）。
 
 ## Windows UIPI 权限边界
 

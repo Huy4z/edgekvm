@@ -7,7 +7,7 @@ use kvm_layout::DisplayGroup;
 use kvm_proto::{DeviceId, ScreenId};
 
 use crate::{
-    BarrierSegment, CaptureCapabilities, CaptureEvent, ClipboardChange, DisplayGroupProvider, EdgeInputCapture,
+    CaptureCapabilities, CaptureEvent, ClipboardChange, DisplayGroupProvider, EdgeInputCapture, EdgePortalSegment,
     GrabMask, InputInjector, PlatformError, TextClipboard,
 };
 
@@ -25,7 +25,7 @@ impl DisplayGroupProvider for NullDisplayGroup {
     }
 }
 
-/// 空捕获端：永远不产生事件，抓取与屏障调用都是无操作。
+/// 空捕获端：永远不产生事件，抓取与共享边调用都是无操作。
 #[derive(Debug, Default)]
 pub struct NullCapture;
 
@@ -38,7 +38,7 @@ impl EdgeInputCapture for NullCapture {
         Ok(())
     }
 
-    fn update_barriers(&mut self, _segments: &[BarrierSegment]) -> Result<(), PlatformError> {
+    fn update_edge_portals(&mut self, _segments: &[EdgePortalSegment]) -> Result<(), PlatformError> {
         Ok(())
     }
 
@@ -121,7 +121,7 @@ mod tests {
         let mut capture = NullCapture;
         assert_eq!(capture.capabilities(), CaptureCapabilities::default());
         capture.set_grab_mask(GrabMask::BOTH).unwrap();
-        capture.update_barriers(&[]).unwrap();
+        capture.update_edge_portals(&[]).unwrap();
         capture.release_to_local(&ScreenId::from("main"), 0, 0).unwrap();
         assert!(tokio::time::timeout(Duration::from_millis(10), capture.next_event()).await.is_err());
     }

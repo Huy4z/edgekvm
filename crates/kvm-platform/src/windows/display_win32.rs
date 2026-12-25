@@ -28,7 +28,7 @@ use crate::{DisplayGroupProvider, PlatformError};
 const MONITORINFOF_PRIMARY: u32 = 1;
 const WINDOW_CLASS_NAME: &str = "EdgeKVMDisplayChangeWindow";
 
-/// 开启 Per-Monitor DPI Awareness v2，避免 Windows 将显示器/光标坐标虚拟化为 96 DPI 假坐标。
+/// 开启 Per-Monitor DPI Awareness v2，避免 Windows 将屏幕/光标坐标虚拟化为 96 DPI 假坐标。
 pub(crate) fn enable_per_monitor_v2() {
     let ok = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     if ok == 0 {

@@ -1,4 +1,4 @@
-//! 线缆 DTO 的本地控制接口/persistence 序列化测试。
+//! 协议数据结构在本地控制接口与配置文件中的 JSON 序列化测试。
 
 use kvm_proto::{
     ClipboardRejectReason, ControlChannel, DeviceId, EdgeSide, OsKind, RevokeReason, ScreenId, ScreenKind,

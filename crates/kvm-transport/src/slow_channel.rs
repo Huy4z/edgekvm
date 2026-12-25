@@ -230,7 +230,7 @@ impl SlowLink {
         ack_rx.await.map_err(|_| TransportError::Protocol("slow writer closed".to_string()))
     }
 
-    /// Stream a whole text clipboard payload in chunks, ending with a flush barrier.
+    /// Stream a whole text clipboard payload in chunks, ending with a flush marker.
     pub async fn send_clipboard(&self, rev: u64, owner: DeviceId, data: &[u8]) -> Result<(), TransportError> {
         let total_len =
             u32::try_from(data.len()).map_err(|_| TransportError::Protocol("clipboard exceeds u32".to_string()))?;

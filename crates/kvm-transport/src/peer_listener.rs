@@ -9,7 +9,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kvm_proto::{ALPN_BUSINESS, ALPN_PAIRING, ChannelRole};
+use kvm_proto::{ALPN_BUSINESS, ALPN_PAIRING, ChannelRole, DeviceId};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, ToSocketAddrs};
@@ -233,10 +233,11 @@ impl TransportBackend for TcpTlsBackend {
     fn dial_fast(
         &self,
         addr: SocketAddr,
+        expected_peer_id: DeviceId,
         context: TransportContext,
     ) -> BoxFuture<'_, Result<Box<dyn PeerTransport>, TransportError>> {
         Box::pin(async move {
-            let stream = dial_business(addr, ChannelRole::FastControl, &context).await?;
+            let stream = dial_business(addr, expected_peer_id, ChannelRole::FastControl, &context).await?;
             Ok(Box::new(stream) as Box<dyn PeerTransport>)
         })
     }
@@ -244,10 +245,11 @@ impl TransportBackend for TcpTlsBackend {
     fn dial_slow(
         &self,
         addr: SocketAddr,
+        expected_peer_id: DeviceId,
         context: TransportContext,
     ) -> BoxFuture<'_, Result<Box<dyn PeerTransport>, TransportError>> {
         Box::pin(async move {
-            let stream = dial_business(addr, ChannelRole::SlowData, &context).await?;
+            let stream = dial_business(addr, expected_peer_id, ChannelRole::SlowData, &context).await?;
             Ok(Box::new(stream) as Box<dyn PeerTransport>)
         })
     }
@@ -255,6 +257,7 @@ impl TransportBackend for TcpTlsBackend {
 
 async fn dial_business(
     addr: SocketAddr,
+    expected_peer_id: DeviceId,
     role: ChannelRole,
     context: &TransportContext,
 ) -> Result<TlsStream<TcpStream>, TransportError> {
@@ -278,7 +281,8 @@ async fn dial_business(
         .and_then(|chain| chain.first())
         .map(Fingerprint::of)
         .ok_or_else(|| TransportError::Handshake("peer presented no certificate".to_string()))?;
-    if !context.trusted.is_trusted(fingerprint) {
+    if !context.trusted.is_trusted(fingerprint) || fingerprint.device_id() != expected_peer_id {
+        debug!(%addr, ?expected_peer_id, actual_peer_id = ?fingerprint.device_id(), "outbound mTLS peer identity mismatch");
         return Err(TransportError::Untrusted);
     }
     timeout_at(deadline, async {

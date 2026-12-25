@@ -83,7 +83,14 @@ impl PeerGroupEngine {
             Frame::Input { event, .. } => self.on_incoming_input(from, event, &mut out),
             Frame::Ack { .. } => {}
             Frame::DisplayGroupUpdate(wire) => {
-                if self.layout_sync.apply_remote_display_group(from, wire).is_ok() {
+                let res = if wire.device_id == from {
+                    self.layout_sync.apply_remote_display_group(from, wire)
+                } else if wire.device_id != self.local_device && !self.is_peer_connected(&wire.device_id) {
+                    self.layout_sync.apply_cached_display_group(wire)
+                } else {
+                    Ok(crate::layout_sync::DisplayGroupOutcome::RejectedWrongAuthor)
+                };
+                if res.is_ok() {
                     self.ensure_valid_pointer_focus(&mut out);
                 }
             }
@@ -131,7 +138,7 @@ impl PeerGroupEngine {
         out
     }
 
-    /// 平台边缘屏障触发的入站光标跨边事件：作为中间设备不中继，直接向当前控制方发一跳 `Handoff`。
+    /// 平台共享边触发的入站光标跨边事件：作为中间设备不中继，直接向当前控制方发一跳 `Handoff`。
     pub fn on_incoming_edge_handoff(
         &mut self,
         target_device: DeviceId,

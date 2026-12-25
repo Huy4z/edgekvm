@@ -106,7 +106,7 @@ fn random_400_rounds_never_leave_stuck_keys_or_buttons() {
             nodes.insert(id, SimNode { engine: eng, os_injected_pressed: BTreeSet::new() });
         }
 
-        // Connect all 4 devices in a full mesh.
+        // Connect all 4 devices in a full peer group.
         for a in 1u8..=4 {
             for b in 1u8..=4 {
                 if a != b {

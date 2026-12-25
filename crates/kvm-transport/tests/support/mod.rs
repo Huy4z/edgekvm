@@ -109,7 +109,7 @@ pub fn manual_prompt() -> (PairingPrompt, PromptController) {
     (prompt, PromptController { rx, last: None })
 }
 
-/// 用真实回环配对通道完成一次自动确认配对，返回 (服务端结果, 客户端结果)。
+/// 用真实回环配对通道完成一次自动确认配对，返回 (响应方结果, 发起方结果)。
 pub async fn complete_pairing(
     server_id: &Identity,
     client_id: &Identity,

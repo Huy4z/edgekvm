@@ -20,7 +20,7 @@ fn gnome_wayland_with_all_portals_selects_wayland_primary() {
     assert!(decision.reasons.is_empty());
     assert_eq!(
         decision.capabilities,
-        CaptureCapabilities { independent_pointer_keyboard_grab: false, edge_barriers: true }
+        CaptureCapabilities { independent_pointer_keyboard_grab: false, edge_portal_capture: true }
     );
 }
 

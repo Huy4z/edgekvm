@@ -10,23 +10,24 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use zbus::{Message, MessageStream, OwnedObjectPath, OwnedVariant};
 
-use super::barrier_planner::{
-    PortalBarrier, activation_norm_pos_milli, anti_bounce_release, plan_portal_barriers, resolve_triggered_barrier,
-};
 use super::capture_logic::{
     CaptureRecoveryState, EisCaptureTranslator, HybridGrabState, RecoveryAction, RecoverySignal,
 };
 use super::display::query_group;
+use super::edge_portal_planner::{
+    PortalEdgeSegment, activation_norm_pos_milli, anti_bounce_release, plan_edge_portals, resolve_triggered_portal,
+    screen_local_to_desktop_global,
+};
 use super::eis::{EisReceiver, EisReceiverEvent};
 use super::input_capture::InputCaptureSession;
 use super::portal::{IFACE_INPUT_CAPTURE, PORTAL_DEST, PORTAL_PATH, PortalClient, get_position, get_u32};
 use super::session::RestoreTokenStore;
 use crate::linux_fallback::EscapeHotkeyDetector;
-use crate::{BarrierSegment, CaptureEvent, GrabMask, PlatformError};
+use crate::{CaptureEvent, EdgePortalSegment, GrabMask, PlatformError};
 
 pub(super) enum CaptureCommand {
     SetGrabMask(GrabMask),
-    UpdateBarriers(Vec<BarrierSegment>),
+    UpdatePortals(Vec<EdgePortalSegment>),
     ReleaseToLocal { screen_id: ScreenId, x: i32, y: i32 },
 }
 
@@ -57,8 +58,8 @@ pub(super) struct CaptureActor {
     pub(super) signals: MessageStream,
     pub(super) eis: Option<EisReceiver>,
     pub(super) zone_set: u32,
-    pub(super) desired_segments: Vec<BarrierSegment>,
-    pub(super) barriers: Vec<PortalBarrier>,
+    pub(super) desired_segments: Vec<EdgePortalSegment>,
+    pub(super) portals: Vec<PortalEdgeSegment>,
     pub(super) recovery: CaptureRecoveryState,
     pub(super) translator: EisCaptureTranslator,
     pub(super) escape: EscapeHotkeyDetector,
@@ -90,8 +91,8 @@ impl CaptureActor {
 
     async fn rebuild_session(&mut self) -> Result<(), PlatformError> {
         self.release_active_to_center().await;
-        // GNOME Mutter 在 SetPointerBarriers/Disable 后重新 Enable 有历史 bug，因此按调研建议
-        // 关闭旧会话并用 restore_token 重建新会话。
+        // GNOME Mutter 在同一会话上重复 SetPointerBarriers / Disable 后重新 Enable 容易失效，
+        // 直接关闭旧会话并用 restore_token 重建新会话可稳定生效且不重复弹授权框。
         self.session.close().await;
         self.eis = None;
         self.refresh_group().await;
@@ -117,16 +118,16 @@ impl CaptureActor {
         self.signals = new_signals;
         self.eis = Some(new_eis);
         self.zone_set = zone_set;
-        let planned = plan_portal_barriers(&self.group, &self.desired_segments);
-        let failed = self.session.set_pointer_barriers(&planned, zone_set).await?;
+        let planned = plan_edge_portals(&self.group, &self.desired_segments);
+        let failed = self.session.set_edge_portals(&planned, zone_set).await?;
         if !failed.is_empty() {
-            warn!(?failed, "portal rejected pointer barriers during rebuild");
+            warn!(?failed, "portal rejected edge portals during rebuild");
         }
         self.session.enable().await?;
-        self.barriers = planned;
+        self.portals = planned;
         self.recovery.on_session_ready(zone_set);
         self.translator.reset();
-        debug!(zone_set, barriers = self.barriers.len(), "capture session rebuilt");
+        debug!(zone_set, portals = self.portals.len(), "capture session rebuilt");
         Ok(())
     }
 
@@ -160,7 +161,7 @@ impl CaptureActor {
                 }
                 RecoveryAction::ReleaseActivation { activation_id: None } => {}
                 RecoveryAction::EmitSessionReset => self.emit(CaptureEvent::SessionReset),
-                RecoveryAction::RebuildBarriers | RecoveryAction::RestartSession => rebuild = true,
+                RecoveryAction::RebuildPortals | RecoveryAction::RestartSession => rebuild = true,
             }
         }
         if rebuild && let Err(err) = self.rebuild_session().await {
@@ -175,19 +176,20 @@ impl CaptureActor {
                 self.grab_mask = mask;
                 debug!(pointer = mask.pointer, keyboard = mask.keyboard, "updated Wayland grab mask");
             }
-            CaptureCommand::UpdateBarriers(segments) => {
+            CaptureCommand::UpdatePortals(segments) => {
                 self.desired_segments = segments;
                 if let Err(err) = self.rebuild_session().await {
-                    warn!(error = %err, "failed to apply updated pointer barriers");
+                    warn!(error = %err, "failed to apply updated edge portals");
                 }
             }
             CaptureCommand::ReleaseToLocal { screen_id, x, y } => {
                 let Some(activation_id) = self.active_activation.take() else { return };
                 let side = self.active_side.take().unwrap_or(EdgeSide::Right);
                 self.active_screen = None;
+                let (gx, gy) = screen_local_to_desktop_global(&self.group, &screen_id, x, y);
                 let (rx, ry) = match self.group.screen(&screen_id) {
-                    Some(screen) => anti_bounce_release(screen, side, x as f64, y as f64),
-                    None => (x, y),
+                    Some(screen) => anti_bounce_release(screen, side, gx as f64, gy as f64),
+                    None => (gx, gy),
                 };
                 if let Err(err) = self.session.release(activation_id, rx as f64, ry as f64).await {
                     warn!(error = %err, activation_id, "failed to release cursor to local screen");
@@ -213,15 +215,15 @@ impl CaptureActor {
                 let (cx, cy) = get_position(&options, "cursor_position").unwrap_or((0.0, 0.0));
                 let _ = self.recovery.on_signal(RecoverySignal::Activated { activation_id, barrier_id });
                 self.active_activation = Some(activation_id);
-                let hit = resolve_triggered_barrier(&self.barriers, barrier_id, cx, cy).cloned();
-                if let Some(barrier) = hit {
-                    let norm = activation_norm_pos_milli(&barrier, cx, cy);
-                    self.active_side = Some(barrier.side);
-                    self.active_screen = Some(barrier.screen_id.clone());
+                let hit = resolve_triggered_portal(&self.portals, barrier_id, cx, cy).cloned();
+                if let Some(portal) = hit {
+                    let norm = activation_norm_pos_milli(&portal, cx, cy);
+                    self.active_side = Some(portal.side);
+                    self.active_screen = Some(portal.screen_id.clone());
                     self.emit(CaptureEvent::EdgeCrossed {
-                        edge_id: barrier.edge_id,
-                        screen_id: barrier.screen_id,
-                        edge: barrier.side,
+                        edge_id: portal.edge_id,
+                        screen_id: portal.screen_id,
+                        edge: portal.side,
                         norm_pos_milli: norm,
                     });
                 }

@@ -38,7 +38,9 @@ pub use discovery::{
     resolve_manual_addresses, select_physical_interfaces,
 };
 pub use discovery_mock::{InMemoryDiscoveryHub, MockDiscovery};
-pub use discovery_udp::{UdpDiscovery, discover_local_interfaces};
+pub use discovery_udp::{
+    UdpDiscovery, compute_firewall_warning, counts_as_lan_firewall_feedback, discover_local_interfaces,
+};
 pub use identity::{Fingerprint, Identity};
 pub use kvm_proto::{ChannelRole, DEFAULT_CLIPBOARD_MAX_BYTES};
 pub use pairing::{

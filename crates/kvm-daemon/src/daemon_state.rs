@@ -1,11 +1,11 @@
-//! 后台引擎对外暴露的状态快照、实时事件与共享边屏障转换（供控制接口与测试使用）。
+//! 后台引擎对外暴露的状态快照、实时事件与共享边转换（供控制接口与测试使用）。
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
 use kvm_core::{FocusMode, LayoutConflictNotice, LocalSwitches, PeerGroupEngine};
 use kvm_layout::{Axis, SharedEdge, Workspace};
-use kvm_platform::BarrierSegment;
+use kvm_platform::{CaptureCapabilities, EdgePortalSegment};
 use kvm_proto::{
     ClipboardRejectReason, ControlChannel, DeviceId, EdgeSide, RevokeReason, ScreenId, WireDisplayGroup,
     WireGroupPlacement, WireMember,
@@ -165,6 +165,37 @@ pub struct RoutingSnapshot {
     pub incoming_keyboard_controller: Option<DeviceId>,
 }
 
+/// 平台捕获能力与桌面限制提示（如 Ubuntu GNOME Wayland 门户联合抓取说明）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureCapabilitiesSnapshot {
+    pub independent_pointer_keyboard_grab: bool,
+    pub edge_portal_capture: bool,
+    pub limitation_notice: Option<String>,
+}
+
+impl CaptureCapabilitiesSnapshot {
+    pub fn from_platform(caps: CaptureCapabilities) -> Self {
+        let limitation_notice = if !caps.independent_pointer_keyboard_grab && caps.edge_portal_capture {
+            Some(
+                "当前 Ubuntu GNOME Wayland 门户在跨屏激活时会同时接管鼠标与键盘，未切换的一侧输入会在本地被过滤；按 左Ctrl + 左Alt + 退格键 可随时立刻归还本机。"
+                    .to_string(),
+            )
+        } else if !caps.edge_portal_capture {
+            Some(
+                "当前平台后端不支持操作系统共享边触发，请使用快捷键（LeftAlt + 1..9）或控制界面切换焦点屏幕。"
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+        Self {
+            independent_pointer_keyboard_grab: caps.independent_pointer_keyboard_grab,
+            edge_portal_capture: caps.edge_portal_capture,
+            limitation_notice,
+        }
+    }
+}
+
 /// 后台引擎完整状态快照（控制界面初始化与实时刷新统一读取此结构）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonSnapshot {
@@ -181,6 +212,7 @@ pub struct DaemonSnapshot {
     pub recent_layout_conflict: Option<LayoutConflictSummary>,
     pub clipboard_max_bytes: usize,
     pub clipboard_pending_offer: bool,
+    pub capture_capabilities: CaptureCapabilitiesSnapshot,
 }
 
 /// 后台引擎向控制界面与测试观察者主动推送的实时事件。
@@ -220,6 +252,7 @@ pub fn build_daemon_snapshot(
     display_name: &str,
     pending_pairings: Vec<PairingSessionSummary>,
     recent_layout_conflict: Option<LayoutConflictSummary>,
+    capture_capabilities: CaptureCapabilities,
 ) -> DaemonSnapshot {
     let local_id = engine.local_device();
     let connected_map: HashMap<DeviceId, SocketAddr> =
@@ -292,17 +325,28 @@ pub fn build_daemon_snapshot(
         recent_layout_conflict,
         clipboard_max_bytes: engine.clipboard().max_bytes(),
         clipboard_pending_offer: engine.clipboard().has_pending_remote_offer(),
+        capture_capabilities: CaptureCapabilitiesSnapshot::from_platform(capture_capabilities),
     }
 }
 
-/// 计算本机外轮廓上需要向平台层注册的共享边屏障线段（转换为本机屏组局部坐标，绝不包含设备内屏缝）。
-pub fn compute_local_barriers(ws: &Workspace, local_device: &DeviceId) -> Vec<BarrierSegment> {
+/// 计算本机外轮廓上需要向平台层注册的共享边线段（转换为本机屏组局部坐标，绝不包含设备内屏缝）。
+///
+/// 当焦点锁定开启或禁止向外共享时返回空列表，避免门户在不可跨屏时拦截光标。
+pub fn compute_local_edge_portals(
+    ws: &Workspace,
+    local_device: &DeviceId,
+    focus_locked: bool,
+    can_share_outbound: bool,
+) -> Vec<EdgePortalSegment> {
+    if focus_locked || !can_share_outbound {
+        return Vec::new();
+    }
     let (ox, oy) = ws.placement_xy(local_device).unwrap_or((0, 0));
     ws.shared_edges()
         .into_iter()
         .filter_map(|edge| {
             let ep = edge.endpoint_for(local_device)?;
-            Some(BarrierSegment {
+            Some(EdgePortalSegment {
                 edge_id: edge.id.clone(),
                 screen_id: ep.screen_id.clone(),
                 side: ep.side,

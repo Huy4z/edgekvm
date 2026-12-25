@@ -9,19 +9,12 @@ use tracing::{info, warn};
 pub fn browser_launch_spec(target_os: &str, url: &str) -> (String, Vec<String>) {
     match target_os {
         "windows" => ("cmd".to_string(), vec!["/C".to_string(), "start".to_string(), String::new(), url.to_string()]),
-        "macos" => ("open".to_string(), vec![url.to_string()]),
         _ => ("xdg-open".to_string(), vec![url.to_string()]),
     }
 }
 
 fn current_target_os() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "macos"
-    } else {
-        "linux"
-    }
+    if cfg!(target_os = "windows") { "windows" } else { "linux" }
 }
 
 /// 尝试用本机默认浏览器打开控制界面地址。
@@ -59,6 +52,5 @@ mod tests {
             browser_launch_spec("windows", url),
             ("cmd".to_string(), vec!["/C".into(), "start".into(), String::new(), url.to_string()])
         );
-        assert_eq!(browser_launch_spec("macos", url), ("open".to_string(), vec![url.to_string()]));
     }
 }

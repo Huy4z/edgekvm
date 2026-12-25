@@ -1,11 +1,13 @@
 //! 低延迟 `RemoteDesktop` + EIS 键鼠注入器：有界队列背压、写停滞超时与全量松键释放。
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use kvm_event::{InputEvent, ScrollAxis};
+use kvm_layout::DisplayGroup;
 use kvm_proto::ScreenId;
 use tracing::debug;
 
+use super::edge_portal_planner::screen_local_to_desktop_global;
 use super::eis::{EisInjectCommand, EisSender};
 use super::injector_logic::PressedTracker;
 use super::session::{RemoteDesktopSession, SessionConfig};
@@ -18,6 +20,7 @@ pub const DEFAULT_INJECT_QUEUE_CAPACITY: usize = 256;
 pub struct WaylandInjector {
     sender: EisSender,
     pressed: PressedTracker,
+    display_group: Option<Arc<RwLock<DisplayGroup>>>,
     _session: Option<Arc<RemoteDesktopSession>>,
 }
 
@@ -27,9 +30,18 @@ impl WaylandInjector {
         session: Arc<RemoteDesktopSession>,
         queue_capacity: usize,
     ) -> Result<Self, PlatformError> {
+        Self::open_with_session_and_group(session, None, queue_capacity).await
+    }
+
+    /// 使用共享会话与实时本机屏组快照建立注入通道（支持多屏 `warp_pointer` 桌面偏移换算）。
+    pub async fn open_with_session_and_group(
+        session: Arc<RemoteDesktopSession>,
+        display_group: Option<Arc<RwLock<DisplayGroup>>>,
+        queue_capacity: usize,
+    ) -> Result<Self, PlatformError> {
         let stream = session.connect_to_eis().await?;
         let sender = EisSender::connect(stream, queue_capacity).await?;
-        Ok(Self { sender, pressed: PressedTracker::new(), _session: Some(session) })
+        Ok(Self { sender, pressed: PressedTracker::new(), display_group, _session: Some(session) })
     }
 
     /// 独立打开一个 RemoteDesktop 会话并建立注入通道。
@@ -51,8 +63,14 @@ impl InputInjector for WaylandInjector {
         Ok(())
     }
 
-    fn warp_pointer(&mut self, _screen_id: &ScreenId, logical_x: i32, logical_y: i32) -> Result<(), PlatformError> {
-        self.sender.try_send(EisInjectCommand::PointerAbsolute { x: logical_x as f32, y: logical_y as f32 })
+    fn warp_pointer(&mut self, screen_id: &ScreenId, logical_x: i32, logical_y: i32) -> Result<(), PlatformError> {
+        let (gx, gy) = self
+            .display_group
+            .as_ref()
+            .and_then(|lock| lock.read().ok())
+            .map(|group| screen_local_to_desktop_global(&group, screen_id, logical_x, logical_y))
+            .unwrap_or((logical_x, logical_y));
+        self.sender.try_send(EisInjectCommand::PointerAbsolute { x: gx as f32, y: gy as f32 })
     }
 
     fn release_all(&mut self) -> Result<(), PlatformError> {

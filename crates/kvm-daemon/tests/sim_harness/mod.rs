@@ -242,7 +242,7 @@ pub async fn wait_group_converged(nodes: &[&SimNode]) {
     .await;
 }
 
-/// 由指定节点把多台设备沿水平直线紧贴摆放（每台 1920×1080）并等待全群排布收敛。
+/// 由指定设备把多台设备沿水平直线紧贴摆放（每台 1920×1080）并等待全群排布收敛。
 pub async fn arrange_horizontal_line(driver: &SimNode, ordered: &[&SimNode]) {
     // 先拉开到高位避免中间拖拽碰撞，再逐一贴边对齐。
     for (idx, node) in ordered.iter().enumerate() {

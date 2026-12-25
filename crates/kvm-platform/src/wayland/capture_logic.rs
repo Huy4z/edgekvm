@@ -4,9 +4,9 @@ use kvm_event::InputEvent;
 
 use crate::{CaptureCapabilities, GrabMask};
 
-/// Ubuntu GNOME Wayland 门户捕获能力：支持外轮廓屏障，但活动抓取期间无法真正按通道解抓取。
+/// Ubuntu GNOME Wayland 门户捕获能力：支持外轮廓共享边触发，但活动抓取期间无法真正按通道解抓取。
 pub const WAYLAND_CAPTURE_CAPABILITIES: CaptureCapabilities =
-    CaptureCapabilities { independent_pointer_keyboard_grab: false, edge_barriers: true };
+    CaptureCapabilities { independent_pointer_keyboard_grab: false, edge_portal_capture: true };
 
 /// 混合抓取状态：门户能力与上层请求掩码的组合视图。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +64,7 @@ pub enum RecoverySignal {
 pub enum RecoveryAction {
     ReleaseActivation { activation_id: Option<u32> },
     EmitSessionReset,
-    RebuildBarriers,
+    RebuildPortals,
     RestartSession,
 }
 
@@ -135,7 +135,7 @@ impl CaptureRecoveryState {
                     actions.push(RecoveryAction::ReleaseActivation { activation_id: Some(id) });
                 }
                 actions.push(RecoveryAction::EmitSessionReset);
-                actions.push(RecoveryAction::RebuildBarriers);
+                actions.push(RecoveryAction::RebuildPortals);
                 actions
             }
             RecoverySignal::PeripheralRemoved => {
@@ -267,7 +267,7 @@ mod tests {
 
         assert_eq!(
             WAYLAND_CAPTURE_CAPABILITIES,
-            CaptureCapabilities { independent_pointer_keyboard_grab: false, edge_barriers: true }
+            CaptureCapabilities { independent_pointer_keyboard_grab: false, edge_portal_capture: true }
         );
     }
 
@@ -326,7 +326,7 @@ mod tests {
         assert!(state.on_signal(RecoverySignal::ZonesChanged { zone_set: 7 }).is_empty());
         assert_eq!(
             state.on_signal(RecoverySignal::ZonesChanged { zone_set: 12 }),
-            vec![RecoveryAction::EmitSessionReset, RecoveryAction::RebuildBarriers]
+            vec![RecoveryAction::EmitSessionReset, RecoveryAction::RebuildPortals]
         );
         assert_eq!(state.last_zone_set(), 12);
     }

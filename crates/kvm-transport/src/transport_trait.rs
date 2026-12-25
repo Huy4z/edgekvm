@@ -122,12 +122,14 @@ pub trait TransportBackend: Send + Sync + 'static {
     fn dial_fast(
         &self,
         addr: SocketAddr,
+        expected_peer_id: DeviceId,
         context: TransportContext,
     ) -> BoxFuture<'_, Result<Box<dyn PeerTransport>, TransportError>>;
 
     fn dial_slow(
         &self,
         addr: SocketAddr,
+        expected_peer_id: DeviceId,
         context: TransportContext,
     ) -> BoxFuture<'_, Result<Box<dyn PeerTransport>, TransportError>>;
 }

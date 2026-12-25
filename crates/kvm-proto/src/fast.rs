@@ -119,7 +119,7 @@ pub enum Frame {
         author_id: DeviceId,
         groups: Vec<WireGroupPlacement>,
     },
-    /// 全局排布摘要，用于连接后的反熵比对。
+    /// 全局排布摘要，用于建连后的版本摘要比对。
     LayoutDigest {
         rev: u64,
         author_id: DeviceId,

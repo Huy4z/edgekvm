@@ -4,6 +4,7 @@
 //! 文件不存在时返回默认配置，文件损坏时返回明确错误而不静默覆盖。
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,38 @@ pub const DEFAULT_DAEMON_BIND: &str = "0.0.0.0:24800";
 pub const DEFAULT_TICK_INTERVAL: Duration = Duration::from_millis(250);
 pub const DEFAULT_DISCOVERY_SCAN_TIMEOUT: Duration = Duration::from_millis(600);
 pub const DEFAULT_DISCOVERY_RECONNECT_INTERVAL: Duration = Duration::from_millis(1500);
+
+/// 纯逻辑解析默认配置目录，兼容 Linux (`XDG_CONFIG_HOME` / `HOME`) 与 Windows (`APPDATA` / `USERPROFILE`)。
+pub fn resolve_config_dir_from_env(
+    xdg_config_home: Option<OsString>,
+    appdata: Option<OsString>,
+    home: Option<OsString>,
+    userprofile: Option<OsString>,
+) -> Result<PathBuf> {
+    if let Some(xdg) = xdg_config_home.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(xdg).join("edgekvm"));
+    }
+    if let Some(appdata) = appdata.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(appdata).join("edgekvm"));
+    }
+    if let Some(home) = home.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home).join(".config").join("edgekvm"));
+    }
+    if let Some(profile) = userprofile.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(profile).join(".config").join("edgekvm"));
+    }
+    anyhow::bail!("none of XDG_CONFIG_HOME, APPDATA, HOME, or USERPROFILE is set")
+}
+
+/// 从当前进程环境变量解析默认配置目录。
+pub fn default_config_dir_from_env() -> Result<PathBuf> {
+    resolve_config_dir_from_env(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("APPDATA"),
+        std::env::var_os("HOME"),
+        std::env::var_os("USERPROFILE"),
+    )
+}
 
 pub const fn current_os_kind() -> OsKind {
     #[cfg(target_os = "linux")]
@@ -371,5 +404,35 @@ mod tests {
         fs::write(&path, b"{ not valid json").unwrap();
         assert!(DaemonStateFile::load_or_default(&path, "laptop").is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_config_dir_resolves_windows_appdata_and_userprofile_fallbacks() {
+        let xdg = Some(OsString::from("/tmp/xdg"));
+        let appdata = Some(OsString::from(r"C:\Users\alice\AppData\Roaming"));
+        let home = Some(OsString::from("/home/alice"));
+        let userprofile = Some(OsString::from(r"C:\Users\alice"));
+
+        assert_eq!(
+            resolve_config_dir_from_env(xdg.clone(), appdata.clone(), home.clone(), userprofile.clone()).unwrap(),
+            PathBuf::from("/tmp/xdg").join("edgekvm"),
+            "XDG_CONFIG_HOME keeps precedence when set"
+        );
+        assert_eq!(
+            resolve_config_dir_from_env(None, appdata.clone(), home.clone(), userprofile.clone()).unwrap(),
+            PathBuf::from(r"C:\Users\alice\AppData\Roaming").join("edgekvm"),
+            "APPDATA is the primary Windows fallback"
+        );
+        assert_eq!(
+            resolve_config_dir_from_env(None, None, home, userprofile.clone()).unwrap(),
+            PathBuf::from("/home/alice").join(".config").join("edgekvm"),
+            "HOME is the primary Unix fallback"
+        );
+        assert_eq!(
+            resolve_config_dir_from_env(Some(OsString::new()), Some(OsString::new()), None, userprofile,).unwrap(),
+            PathBuf::from(r"C:\Users\alice").join(".config").join("edgekvm"),
+            "USERPROFILE is the final Windows fallback and empty variables are ignored"
+        );
+        assert!(resolve_config_dir_from_env(None, None, None, None).is_err());
     }
 }

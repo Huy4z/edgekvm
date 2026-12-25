@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use kvm_daemon::autostart::{
-    AutostartOs, AutostartPaths, InstallOptions, UninstallOptions, WINDOWS_RUN_KEY, WINDOWS_RUN_VALUE,
+    AUTOSTART_ARGS, AutostartOs, AutostartPaths, InstallOptions, UninstallOptions, WINDOWS_RUN_KEY, WINDOWS_RUN_VALUE,
     autostart_status, build_linux_desktop_entry, build_linux_systemd_unit, build_windows_elevated_task_xml,
     build_windows_run_value, install_autostart, uipi_boundary_explanation, uninstall_autostart,
 };
@@ -34,11 +34,12 @@ fn write_state(dir: &Path) {
 fn linux_desktop_entry_is_user_level_and_quotes_executable_path_with_spaces() {
     let exe = Path::new("/home/alice/My Apps/EdgeKVM/edgekvm");
     let desktop = build_linux_desktop_entry(exe);
+    assert!(AUTOSTART_ARGS.contains(&"--no-open-ui"), "autostart must suppress browser auto-open");
     assert!(desktop.starts_with("[Desktop Entry]\n"));
     assert!(desktop.contains("Type=Application"));
     assert!(desktop.contains("Name=EdgeKVM"));
     assert!(
-        desktop.contains("Exec=\"/home/alice/My Apps/EdgeKVM/edgekvm\" run"),
+        desktop.contains("Exec=\"/home/alice/My Apps/EdgeKVM/edgekvm\" run --no-open-ui"),
         "Exec line must quote binary path with spaces, got:\n{desktop}"
     );
     assert!(desktop.contains("Terminal=false"));
@@ -58,7 +59,7 @@ fn linux_systemd_user_unit_is_user_level_with_valid_execstart_and_quoting() {
     assert!(unit.contains("[Service]\n"));
     assert!(unit.contains("[Install]\n"));
     assert!(unit.contains("WantedBy=default.target"));
-    assert!(unit.contains("ExecStart=\"/home/alice/My Apps/EdgeKVM/edgekvm\" run"));
+    assert!(unit.contains("ExecStart=\"/home/alice/My Apps/EdgeKVM/edgekvm\" run --no-open-ui"));
     let lower = unit.to_ascii_lowercase();
     assert!(!lower.contains("user=root"));
     assert!(!lower.contains("sudo"));
@@ -69,7 +70,7 @@ fn linux_systemd_user_unit_is_user_level_with_valid_execstart_and_quoting() {
 fn windows_current_user_autostart_targets_hkcu_run_and_quotes_executable() {
     let exe = Path::new(r"C:\Program Files\EdgeKVM\edgekvm.exe");
     let value = build_windows_run_value(exe);
-    assert_eq!(value, "\"C:\\Program Files\\EdgeKVM\\edgekvm.exe\" run");
+    assert_eq!(value, "\"C:\\Program Files\\EdgeKVM\\edgekvm.exe\" run --no-open-ui");
     assert_eq!(WINDOWS_RUN_KEY, r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run");
     assert_eq!(WINDOWS_RUN_VALUE, "EdgeKVM");
 }
@@ -82,7 +83,7 @@ fn windows_elevated_task_xml_requests_highest_available_and_documents_uipi_bound
     assert!(xml.contains("<LogonTrigger>"));
     assert!(xml.contains("<RunLevel>HighestAvailable</RunLevel>"));
     assert!(xml.contains("<Command>C:\\Program Files\\EdgeKVM\\edgekvm.exe</Command>"));
-    assert!(xml.contains("<Arguments>run</Arguments>"));
+    assert!(xml.contains("<Arguments>run --no-open-ui</Arguments>"));
     assert_eq!(xml, build_windows_elevated_task_xml(exe), "task XML must be deterministic");
 
     let note = uipi_boundary_explanation();
@@ -143,11 +144,23 @@ fn autostart_systemd_install_and_plain_uninstall_keep_identity() {
 
     let outcome = install_autostart(&paths, &InstallOptions { elevated: false, systemd: true }).unwrap();
     let unit = home.join(".config/systemd/user/edgekvm.service");
-    assert_eq!(outcome.targets, vec![unit.clone()]);
+    let wants_link = home.join(".config/systemd/user/default.target.wants/edgekvm.service");
+    assert_eq!(outcome.targets, vec![unit.clone(), wants_link.clone()]);
     assert!(unit.is_file());
+    assert!(wants_link.exists(), "systemd install must create default.target.wants enable symlink");
+    let meta = fs::symlink_metadata(&wants_link).unwrap();
+    #[cfg(unix)]
+    {
+        assert!(meta.file_type().is_symlink(), "default.target.wants entry must be a symlink");
+        assert_eq!(fs::read_link(&wants_link).unwrap(), Path::new("../edgekvm.service"));
+    }
+    let _ = meta;
 
     let report = uninstall_autostart(&paths, &UninstallOptions::default()).unwrap();
     assert!(!unit.exists());
+    assert!(!wants_link.exists(), "uninstall must remove systemd enable symlink");
+    assert!(report.removed_autostart.contains(&unit));
+    assert!(report.removed_autostart.contains(&wants_link));
     assert!(report.removed_state_files.is_empty());
     assert!(config_dir.join("cert.pem").is_file(), "plain uninstall must keep identity files");
     assert!(config_dir.join("daemon_state.json").is_file());

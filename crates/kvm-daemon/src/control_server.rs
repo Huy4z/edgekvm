@@ -20,6 +20,14 @@ const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 格式化带一次性口令的本机回环控制页面地址（兼容 IPv4 与 IPv6 `[::1]`）。
+pub fn format_control_url(addr: SocketAddr, token: &str) -> String {
+    match addr.ip() {
+        std::net::IpAddr::V6(v6) => format!("http://[{v6}]:{}/#token={token}", addr.port()),
+        std::net::IpAddr::V4(v4) => format!("http://{v4}:{}/#token={token}", addr.port()),
+    }
+}
+
 /// 运行在真实回环 TCP 上的本机控制接口服务器。
 pub struct ControlServer {
     local_addr: SocketAddr,
@@ -61,7 +69,7 @@ impl ControlServer {
 
     /// 带一次性口令的本机页面地址；口令放在 URL fragment 中，避免经 Referer 或日志查询串泄漏。
     pub fn control_url(&self) -> String {
-        format!("http://127.0.0.1:{}/#token={}", self.local_addr.port(), self.token())
+        format_control_url(self.local_addr, self.token())
     }
 
     pub async fn shutdown(mut self) {
@@ -390,5 +398,19 @@ async fn handle_sse(mut stream: TcpStream, handle: DaemonHandle, mut shutdown_rx
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_control_url_handles_ipv4_and_ipv6_loopback() {
+        let v4: SocketAddr = "127.0.0.1:24801".parse().unwrap();
+        assert_eq!(format_control_url(v4, "tok123"), "http://127.0.0.1:24801/#token=tok123");
+
+        let v6: SocketAddr = "[::1]:24801".parse().unwrap();
+        assert_eq!(format_control_url(v6, "tok123"), "http://[::1]:24801/#token=tok123");
     }
 }

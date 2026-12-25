@@ -1,10 +1,10 @@
 use std::time::{Duration, Instant};
 
 use kvm_core::{CoreAction, FocusMode, GrabMask, PeerGroupEngine};
-use kvm_event::keycode::{BTN_LEFT, KEY_A, KEY_BACKSPACE, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTSHIFT};
+use kvm_event::keycode::{BTN_LEFT, KEY_1, KEY_A, KEY_BACKSPACE, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTSHIFT};
 use kvm_event::{InputEvent, ScrollAxis};
 use kvm_layout::{DisplayGroup, Screen};
-use kvm_proto::{DeviceId, Frame, ScreenId, ScreenKind};
+use kvm_proto::{DeviceId, EdgeSide, Frame, ScreenId, ScreenKind};
 
 fn dev(id: u8) -> DeviceId {
     DeviceId([id; 32])
@@ -272,4 +272,99 @@ fn escape_hotkey_immediately_returns_control_ungrabs_and_releases_keys() {
         }
         if *to == dev_b
     )));
+}
+
+#[test]
+fn left_alt_digit_shortcut_switches_focus_and_suppresses_key_forwarding() {
+    let t0 = Instant::now();
+    let dev_a = dev(1);
+    let dev_b = dev(2);
+    let mut eng = two_device_engine(t0);
+    let key_2 = KEY_1 + 1;
+
+    // Order is [local A (1), remote B (2)].
+    assert_eq!(eng.shortcut_device_order(), vec![dev_a, dev_b]);
+
+    // LeftAlt + 2 switches focus to B immediately and does NOT forward KEY_2 press or release!
+    let _ = eng.on_local_input(InputEvent::Key { code: KEY_LEFTALT, pressed: true }, t0);
+    let down_acts = eng.on_local_input(InputEvent::Key { code: key_2, pressed: true }, t0 + Duration::from_millis(5));
+    assert_eq!(eng.routing().focused_device, dev_b);
+    assert!(
+        down_acts
+            .iter()
+            .any(|a| matches!(a, CoreAction::Send { to, frame: Frame::FocusAcquire { .. } } if *to == dev_b))
+    );
+    assert!(!down_acts.iter().any(|a| matches!(a, CoreAction::Send { frame: Frame::Input { .. }, .. })));
+
+    let up_acts = eng.on_local_input(InputEvent::Key { code: key_2, pressed: false }, t0 + Duration::from_millis(10));
+    assert!(!up_acts.iter().any(|a| matches!(a, CoreAction::Send { frame: Frame::Input { .. }, .. })));
+    let alt_up =
+        eng.on_local_input(InputEvent::Key { code: KEY_LEFTALT, pressed: false }, t0 + Duration::from_millis(15));
+    assert!(!alt_up.iter().any(|a| matches!(a, CoreAction::Send { frame: Frame::Input { .. }, .. })));
+
+    // Ctrl + LeftAlt + 1 must NOT trigger shortcut (modifier conflict), instead forwards normally.
+    let _ = eng.on_local_input(InputEvent::Key { code: KEY_LEFTCTRL, pressed: true }, t0 + Duration::from_millis(20));
+    let _ = eng.on_local_input(InputEvent::Key { code: KEY_LEFTALT, pressed: true }, t0 + Duration::from_millis(21));
+    let ctrl_alt_1 = eng.on_local_input(InputEvent::Key { code: KEY_1, pressed: true }, t0 + Duration::from_millis(22));
+    assert_eq!(eng.routing().focused_device, dev_b);
+    assert!(ctrl_alt_1.iter().any(|a| matches!(
+        a,
+        CoreAction::Send { frame: Frame::Input { event: InputEvent::Key { code, pressed: true }, .. }, .. } if *code == KEY_1
+    )));
+    let _ = eng.on_local_input(InputEvent::Key { code: KEY_1, pressed: false }, t0 + Duration::from_millis(23));
+    let _ = eng.on_local_input(InputEvent::Key { code: KEY_LEFTALT, pressed: false }, t0 + Duration::from_millis(24));
+    let _ = eng.on_local_input(InputEvent::Key { code: KEY_LEFTCTRL, pressed: false }, t0 + Duration::from_millis(25));
+
+    // LeftAlt + 1 switches focus back to local A cleanly and releases LeftAlt on B!
+    let _ = eng.on_local_input(InputEvent::Key { code: KEY_LEFTALT, pressed: true }, t0 + Duration::from_millis(30));
+    let back_acts = eng.on_local_input(InputEvent::Key { code: KEY_1, pressed: true }, t0 + Duration::from_millis(35));
+    assert_eq!(eng.routing().focused_device, dev_a);
+    assert!(back_acts.iter().any(|a| matches!(
+        a,
+        CoreAction::Send { to, frame: Frame::Input { event: InputEvent::Key { code, pressed: false }, .. } }
+        if *to == dev_b && *code == KEY_LEFTALT
+    )));
+    assert!(
+        back_acts
+            .iter()
+            .any(|a| matches!(a, CoreAction::Send { to, frame: Frame::FocusRelease { .. } } if *to == dev_b))
+    );
+}
+
+#[test]
+fn platform_edge_crossed_honors_edge_buffer_double_push_and_timeout() {
+    let t0 = Instant::now();
+    let dev_a = dev(1);
+    let dev_b = dev(2);
+    let mut eng = two_device_engine(t0);
+    let edge_id = eng.workspace().shared_edges()[0].id.clone();
+
+    eng.set_edge_buffer(true);
+
+    // 1st touch is buffered -> no crossing yet.
+    let a1 = eng.on_local_edge_crossed(&edge_id, &ScreenId::from("a-main"), EdgeSide::Right, 500, t0);
+    assert!(a1.is_empty());
+    assert_eq!(eng.routing().pointer_device, dev_a);
+
+    // Pause longer than touch window (600ms) -> buffer resets, still blocked!
+    let a2 = eng.on_local_edge_crossed(
+        &edge_id,
+        &ScreenId::from("a-main"),
+        EdgeSide::Right,
+        500,
+        t0 + Duration::from_millis(600),
+    );
+    assert!(a2.is_empty());
+    assert_eq!(eng.routing().pointer_device, dev_a);
+
+    // Sustained 2nd push within window (150ms later) -> crosses into B!
+    let a3 = eng.on_local_edge_crossed(
+        &edge_id,
+        &ScreenId::from("a-main"),
+        EdgeSide::Right,
+        500,
+        t0 + Duration::from_millis(750),
+    );
+    assert_eq!(eng.routing().pointer_device, dev_b);
+    assert!(a3.iter().any(|a| matches!(a, CoreAction::Send { to, frame: Frame::PointerEnter { .. } } if *to == dev_b)));
 }

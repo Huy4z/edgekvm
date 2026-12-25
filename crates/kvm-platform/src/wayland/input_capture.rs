@@ -1,4 +1,4 @@
-//! `org.freedesktop.portal.InputCapture` 会话封装：恢复令牌、zones、屏障、启用与释放。
+//! `org.freedesktop.portal.InputCapture` 会话封装：恢复令牌、zones、共享边注册、启用与释放。
 
 use std::collections::HashMap;
 use std::os::unix::net::UnixStream;
@@ -6,7 +6,7 @@ use std::os::unix::net::UnixStream;
 use tracing::warn;
 use zbus::OwnedVariant;
 
-use super::barrier_planner::PortalBarrier;
+use super::edge_portal_planner::PortalEdgeSegment;
 use super::portal::{
     IFACE_INPUT_CAPTURE, PortalClient, empty_options, get_object_or_string, get_str, get_u32, get_u32_list, options,
     ov_cursor_position, ov_position, ov_str, ov_u32,
@@ -96,20 +96,20 @@ impl InputCaptureSession {
         Ok((zones, zone_set))
     }
 
-    /// 注册外轮廓屏障；返回门户拒绝的 barrier_id 列表。
-    pub async fn set_pointer_barriers(
+    /// 向门户注册外轮廓共享边触发段；返回门户拒绝的 id 列表。
+    pub async fn set_edge_portals(
         &self,
-        barriers: &[PortalBarrier],
+        portals: &[PortalEdgeSegment],
         zone_set: u32,
     ) -> Result<Vec<u32>, PlatformError> {
-        let handle_token = self.client.new_token("barriers");
+        let handle_token = self.client.new_token("portals");
         let opts = options([("handle_token", ov_str(&handle_token))]);
-        let entries: Vec<HashMap<&'static str, OwnedVariant>> = barriers
+        let entries: Vec<HashMap<&'static str, OwnedVariant>> = portals
             .iter()
-            .map(|barrier| {
+            .map(|portal| {
                 options([
-                    ("barrier_id", ov_u32(barrier.barrier_id)),
-                    ("position", ov_position(barrier.x1, barrier.y1, barrier.x2, barrier.y2)),
+                    ("barrier_id", ov_u32(portal.portal_id)),
+                    ("position", ov_position(portal.x1, portal.y1, portal.x2, portal.y2)),
                 ])
             })
             .collect();

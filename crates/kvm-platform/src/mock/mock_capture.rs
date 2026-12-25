@@ -1,4 +1,4 @@
-//! 假共享边捕获：可编排输入/跨边/逃生热键事件，并观测抓取掩码、屏障与归还光标调用。
+//! 假共享边捕获：可编排输入/跨边/逃生热键事件，并观测抓取掩码、共享边与归还光标调用。
 
 use std::sync::{Arc, Mutex};
 
@@ -6,7 +6,7 @@ use kvm_event::InputEvent;
 use kvm_proto::{EdgeSide, ScreenId};
 use tokio::sync::mpsc;
 
-use crate::{BarrierSegment, CaptureCapabilities, CaptureEvent, EdgeInputCapture, GrabMask, PlatformError};
+use crate::{CaptureCapabilities, CaptureEvent, EdgeInputCapture, EdgePortalSegment, GrabMask, PlatformError};
 
 /// 一次 `release_to_local` 调用的记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,7 +19,7 @@ pub struct ReleaseCall {
 #[derive(Default)]
 struct CaptureState {
     grab_mask: GrabMask,
-    barriers: Vec<BarrierSegment>,
+    edge_portals: Vec<EdgePortalSegment>,
     releases: Vec<ReleaseCall>,
 }
 
@@ -36,7 +36,7 @@ pub struct MockEdgeCaptureHandle {
 }
 
 impl MockEdgeCapture {
-    /// 创建默认支持独立抓取掩码与边缘屏障的假捕获端。
+    /// 创建默认支持独立抓取掩码与共享边捕获的假捕获端。
     pub fn new() -> (Self, MockEdgeCaptureHandle) {
         Self::with_capabilities(CaptureCapabilities::FULL)
     }
@@ -94,8 +94,8 @@ impl MockEdgeCaptureHandle {
         self.grab_mask().keyboard
     }
 
-    pub fn barriers(&self) -> Vec<BarrierSegment> {
-        self.state.lock().unwrap().barriers.clone()
+    pub fn edge_portals(&self) -> Vec<EdgePortalSegment> {
+        self.state.lock().unwrap().edge_portals.clone()
     }
 
     pub fn release_calls(&self) -> Vec<ReleaseCall> {
@@ -113,8 +113,8 @@ impl EdgeInputCapture for MockEdgeCapture {
         Ok(())
     }
 
-    fn update_barriers(&mut self, segments: &[BarrierSegment]) -> Result<(), PlatformError> {
-        self.state.lock().unwrap().barriers = segments.to_vec();
+    fn update_edge_portals(&mut self, segments: &[EdgePortalSegment]) -> Result<(), PlatformError> {
+        self.state.lock().unwrap().edge_portals = segments.to_vec();
         Ok(())
     }
 
@@ -160,9 +160,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mock_capture_records_barriers_and_release_calls() {
+    async fn mock_capture_records_edge_portals_and_release_calls() {
         let (mut cap, handle) = MockEdgeCapture::new();
-        let segments = vec![BarrierSegment {
+        let segments = vec![EdgePortalSegment {
             edge_id: "edge-1".into(),
             screen_id: ScreenId::from("main"),
             side: EdgeSide::Right,
@@ -171,8 +171,8 @@ mod tests {
             x2: 1920,
             y2: 1080,
         }];
-        cap.update_barriers(&segments).unwrap();
-        assert_eq!(handle.barriers(), segments);
+        cap.update_edge_portals(&segments).unwrap();
+        assert_eq!(handle.edge_portals(), segments);
 
         cap.release_to_local(&ScreenId::from("main"), 12, 34).unwrap();
         let calls = handle.release_calls();
@@ -208,7 +208,7 @@ mod tests {
 
     #[test]
     fn mock_capture_reports_configured_capabilities() {
-        let caps = CaptureCapabilities { independent_pointer_keyboard_grab: true, edge_barriers: false };
+        let caps = CaptureCapabilities { independent_pointer_keyboard_grab: true, edge_portal_capture: false };
         let (cap, _handle) = MockEdgeCapture::with_capabilities(caps);
         assert_eq!(cap.capabilities(), caps);
         let (full, _handle) = MockEdgeCapture::new();

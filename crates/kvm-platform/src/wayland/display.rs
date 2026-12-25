@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use std::sync::{Arc, RwLock};
+
 use futures_util::StreamExt;
 use kvm_layout::DisplayGroup;
 use kvm_proto::DeviceId;
@@ -102,7 +104,7 @@ pub struct WaylandDisplayGroup {
     conn: Connection,
     device_id: DeviceId,
     rev: u64,
-    group: DisplayGroup,
+    group: Arc<RwLock<DisplayGroup>>,
     signals: MessageStream,
 }
 
@@ -130,18 +132,23 @@ impl WaylandDisplayGroup {
         let signals = MessageStream::for_match_rule(rule, &conn, None)
             .await
             .map_err(|err| PlatformError::Unavailable(format!("Mutter signal subscribe failed: {err}")))?;
-        let group = fetch_display_group(&conn, device_id, initial_rev).await?;
+        let group = Arc::new(RwLock::new(fetch_display_group(&conn, device_id, initial_rev).await?));
         Ok(Self { conn, device_id, rev: initial_rev, group, signals })
     }
 
-    pub fn cached_group(&self) -> &DisplayGroup {
-        &self.group
+    pub fn cached_group(&self) -> DisplayGroup {
+        self.group.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// 返回与注入器共享的最新本机屏组快照句柄（热插拔时自动更新）。
+    pub fn shared_group(&self) -> Arc<RwLock<DisplayGroup>> {
+        self.group.clone()
     }
 }
 
 impl DisplayGroupProvider for WaylandDisplayGroup {
     async fn current_display_group(&self) -> Result<DisplayGroup, PlatformError> {
-        Ok(self.group.clone())
+        Ok(self.cached_group())
     }
 
     async fn next_change(&mut self) -> Result<DisplayGroup, PlatformError> {
@@ -150,7 +157,7 @@ impl DisplayGroupProvider for WaylandDisplayGroup {
                 let next_rev = self.rev.saturating_add(1);
                 let group = fetch_display_group(&self.conn, self.device_id, next_rev).await?;
                 self.rev = next_rev;
-                self.group = group.clone();
+                *self.group.write().unwrap_or_else(|e| e.into_inner()) = group.clone();
                 Ok(group)
             }
             None => Err(PlatformError::Closed),

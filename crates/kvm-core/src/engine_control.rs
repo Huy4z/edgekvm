@@ -1,16 +1,24 @@
 //! `PeerGroupEngine` 的内部租约切换、按来源清理与抓取掩码同步辅助方法。
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use kvm_event::InputEvent;
 use kvm_proto::{ControlChannel, DeviceId, EdgeSide, Frame, RevokeReason, ScreenId};
 
 use crate::actions::{CoreAction, PeerDisconnectReason};
 use crate::engine::PeerGroupEngine;
-use crate::routing::{FocusMode, map_entry_to_screen, primary_screen_center, screen_world_rect};
+use crate::routing::{
+    DEFAULT_EDGE_BUFFER_THRESHOLD, FocusMode, map_entry_to_screen, primary_screen_center, screen_world_rect,
+};
+
+/// 平台共享边触发模式下，连续推入同一共享边的有效时间窗口。
+const EDGE_BUFFER_TOUCH_WINDOW: Duration = Duration::from_millis(450);
 
 impl PeerGroupEngine {
-    /// 平台层上报本机光标触发了外轮廓共享边屏障：切出指针到对端设备。
+    /// 平台层上报本机光标触发了外轮廓共享边：切出指针到对端设备。
+    ///
+    /// 若开启了 `routing.edge_buffer`，同一 `(edge_id, screen_id)` 首次触发会被缓冲拦截
+    /// （由上层平台立即 `release_to_local` 归还本地光标），需在短时间窗口内再次向该共享边推入才跨屏。
     pub fn on_local_edge_crossed(
         &mut self,
         edge_id: &str,
@@ -38,6 +46,26 @@ impl PeerGroupEngine {
         };
         if other.device_id == self.local_device || !self.is_peer_connected(&other.device_id) {
             return Vec::new();
+        }
+        if self.routing.edge_buffer {
+            let key = format!("{}:{}", shared.id, screen_id.as_str());
+            let within_window = self.routing.edge_buffer_edge_id.as_deref() == Some(key.as_str())
+                && self
+                    .edge_buffer_last_hit
+                    .is_some_and(|prev| now.saturating_duration_since(prev) <= EDGE_BUFFER_TOUCH_WINDOW);
+            if !within_window {
+                self.routing.edge_buffer_edge_id = Some(key);
+                self.routing.edge_buffer_progress = 0;
+            }
+            self.routing.edge_buffer_progress = self.routing.edge_buffer_progress.saturating_add(1);
+            self.edge_buffer_last_hit = Some(now);
+            let required_hits =
+                ((self.routing.edge_buffer_threshold.max(1) - 1) / DEFAULT_EDGE_BUFFER_THRESHOLD + 2).max(2);
+            if self.routing.edge_buffer_progress < required_hits {
+                return Vec::new();
+            }
+            self.routing.clear_edge_buffer();
+            self.edge_buffer_last_hit = None;
         }
         let world_xy =
             map_entry_to_screen(self.workspace(), &other.device_id, &other.screen_id, other.side, norm_pos_milli)
@@ -110,7 +138,7 @@ impl PeerGroupEngine {
         self.apply_focus_switch(target_device, target_screen, now, out);
     }
 
-    fn apply_focus_switch(
+    pub(crate) fn apply_focus_switch(
         &mut self,
         target_device: DeviceId,
         target_screen: ScreenId,

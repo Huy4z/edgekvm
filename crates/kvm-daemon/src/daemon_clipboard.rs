@@ -12,6 +12,7 @@ pub(crate) enum ClipboardTaskEvent {
     Completed { text: ClipboardText },
     Rejected { from: DeviceId, rev: u64, reason: ClipboardRejectReason },
     Failed { from: DeviceId, reason: String },
+    SlowDialFailed { to: DeviceId, reason: String },
 }
 
 /// 缓存本机最新一次可同步的剪贴板正文，确保按需拉取时返回与 `rev` 严格匹配的内容。
@@ -31,12 +32,20 @@ impl LocalClipboardCache {
 }
 
 /// 在独立后台任务中打开慢通道并流式发送指定版本的本机纯文本剪贴板正文。
-pub(crate) fn spawn_serve_clipboard(pool: Arc<PeerPool>, local_id: DeviceId, to: DeviceId, rev: u64, text: String) {
+pub(crate) fn spawn_serve_clipboard(
+    pool: Arc<PeerPool>,
+    local_id: DeviceId,
+    to: DeviceId,
+    rev: u64,
+    text: String,
+    tx: mpsc::UnboundedSender<ClipboardTaskEvent>,
+) {
     tokio::spawn(async move {
         let link = match pool.open_slow_channel(to).await {
             Ok(link) => link,
             Err(err) => {
                 debug!(?to, rev, error = %err, "failed to open slow channel to serve clipboard");
+                let _ = tx.send(ClipboardTaskEvent::SlowDialFailed { to, reason: err.to_string() });
                 return;
             }
         };
@@ -47,12 +56,19 @@ pub(crate) fn spawn_serve_clipboard(pool: Arc<PeerPool>, local_id: DeviceId, to:
 }
 
 /// 在独立后台任务中向请求方发送慢通道拒绝帧（例如已关闭同步、找不到版本或超限）。
-pub(crate) fn spawn_reject_clipboard(pool: Arc<PeerPool>, to: DeviceId, rev: u64, reason: ClipboardRejectReason) {
+pub(crate) fn spawn_reject_clipboard(
+    pool: Arc<PeerPool>,
+    to: DeviceId,
+    rev: u64,
+    reason: ClipboardRejectReason,
+    tx: mpsc::UnboundedSender<ClipboardTaskEvent>,
+) {
     tokio::spawn(async move {
         let link = match pool.open_slow_channel(to).await {
             Ok(link) => link,
             Err(err) => {
                 debug!(?to, rev, error = %err, "failed to open slow channel to reject clipboard");
+                let _ = tx.send(ClipboardTaskEvent::SlowDialFailed { to, reason: err.to_string() });
                 return;
             }
         };

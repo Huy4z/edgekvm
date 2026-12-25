@@ -9,30 +9,31 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use kvm_event::InputEvent;
 use kvm_event::keycode::{
     BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, KEY_BACKSPACE, KEY_LEFTALT, KEY_LEFTCTRL,
 };
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW,
-    KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSLLHOOKSTRUCT, PostQuitMessage,
-    RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL,
-    RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
-    RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursorPos, ShowCursor, WM_APP, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_XBUTTONDOWN,
+    CallNextHookEx, ClipCursor, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetCursorPos, GetSystemMetrics,
+    GetWindowLongPtrW, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSLLHOOKSTRUCT,
+    PostQuitMessage, RI_MOUSE_BUTTON_4_DOWN, RI_MOUSE_BUTTON_4_UP, RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP,
+    RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
+    RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SetCursorPos, ShowCursor, WM_APP, WM_DESTROY, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+    WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_XBUTTONDOWN,
 };
 
 use super::EDGEKVM_MAGIC;
-use super::geometry;
+use super::geometry::{self, LocalActivityThrottle};
 use super::scancode;
-use crate::{BarrierSegment, CaptureEvent};
+use crate::{CaptureEvent, EdgePortalSegment};
 
 pub(crate) const WM_CAPTURE_GRAB_CHANGED: u32 = WM_APP + 1;
 pub(crate) const WM_CAPTURE_STOP: u32 = WM_APP + 2;
@@ -41,7 +42,7 @@ const WHEEL_DELTA: i32 = 120;
 pub(crate) struct CaptureShared {
     pub(crate) pointer_grabbed: AtomicBool,
     pub(crate) keyboard_grabbed: AtomicBool,
-    pub(crate) barriers: Mutex<Vec<BarrierSegment>>,
+    pub(crate) edge_portals: Mutex<Vec<EdgePortalSegment>>,
     pub(crate) events: tokio::sync::mpsc::UnboundedSender<CaptureEvent>,
     pub(crate) hwnd: AtomicIsize,
 }
@@ -52,11 +53,19 @@ pub(crate) struct HookRuntime {
     held_keys: HashSet<u16>,
     escape_latched: bool,
     applied_pointer_grab: bool,
+    local_activity_throttle: LocalActivityThrottle,
 }
 
 impl HookRuntime {
     pub(crate) fn new(shared: Arc<CaptureShared>, prev_mouse: Option<(i32, i32)>) -> Self {
-        Self { shared, prev_mouse, held_keys: HashSet::new(), escape_latched: false, applied_pointer_grab: false }
+        Self {
+            shared,
+            prev_mouse,
+            held_keys: HashSet::new(),
+            escape_latched: false,
+            applied_pointer_grab: false,
+            local_activity_throttle: LocalActivityThrottle::default(),
+        }
     }
 }
 
@@ -89,20 +98,29 @@ pub(crate) fn current_cursor_pos() -> Option<(i32, i32)> {
 fn apply_pointer_grab(runtime: &mut HookRuntime) {
     let grabbed = runtime.shared.pointer_grabbed.load(Ordering::SeqCst);
     if grabbed && !runtime.applied_pointer_grab {
+        // Win32 ShowCursor 仅作用于当前隐藏消息线程，无法隐藏其他进程窗口上的系统光标；
+        // 因此同时将系统光标停泊到虚拟桌面左上角并以 1×1 ClipCursor 锁定，避免在本地应用上晃动干扰。
         let mut attempts = 0;
         while attempts < 16 && unsafe { ShowCursor(0) } >= 0 {
             attempts += 1;
         }
-        let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } + unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) } / 2;
-        let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } + unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) } / 2;
-        unsafe { SetCursorPos(x, y) };
+        let park_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let park_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let clip =
+            RECT { left: park_x, top: park_y, right: park_x.saturating_add(1), bottom: park_y.saturating_add(1) };
+        unsafe {
+            SetCursorPos(park_x, park_y);
+            ClipCursor(&clip);
+        }
         runtime.prev_mouse = current_cursor_pos();
     } else if !grabbed && runtime.applied_pointer_grab {
+        unsafe { ClipCursor(ptr::null()) };
         let mut attempts = 0;
         while attempts < 16 && unsafe { ShowCursor(1) } < 0 {
             attempts += 1;
         }
         runtime.prev_mouse = current_cursor_pos();
+        runtime.local_activity_throttle.reset();
     }
     runtime.applied_pointer_grab = grabbed;
 }
@@ -122,17 +140,26 @@ pub(crate) unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, 
         let msg = wparam as u32;
         let current = (info.pt.x, info.pt.y);
         let previous = runtime.prev_mouse.replace(current);
-        if msg == WM_MOUSEMOVE
-            && let Some(previous) = previous
-            && let Ok(barriers) = runtime.shared.barriers.try_lock()
-            && let Some(hit) = geometry::detect_outer_contour_edge_crossing(&barriers, previous, current)
-        {
-            let _ = runtime.shared.events.send(CaptureEvent::EdgeCrossed {
-                edge_id: hit.edge_id,
-                screen_id: hit.screen_id,
-                edge: hit.side,
-                norm_pos_milli: hit.norm_pos_milli,
-            });
+        if msg == WM_MOUSEMOVE {
+            let mut crossed = false;
+            if let Some(previous) = previous
+                && let Ok(portals) = runtime.shared.edge_portals.try_lock()
+                && let Some(hit) = geometry::detect_outer_contour_edge_crossing(&portals, previous, current)
+            {
+                crossed = true;
+                let _ = runtime.shared.events.send(CaptureEvent::EdgeCrossed {
+                    edge_id: hit.edge_id,
+                    screen_id: hit.screen_id,
+                    edge: hit.side,
+                    norm_pos_milli: hit.norm_pos_milli,
+                });
+            }
+            if !crossed
+                && previous.is_some_and(|prev| prev != current)
+                && runtime.local_activity_throttle.should_emit(Instant::now())
+            {
+                let _ = runtime.shared.events.send(CaptureEvent::LocalActivity);
+            }
         } else if matches!(
             msg,
             WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
@@ -281,7 +308,10 @@ pub(crate) unsafe extern "system" fn capture_wnd_proc(hwnd: HWND, msg: u32, wpar
             0
         }
         WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+            unsafe {
+                ClipCursor(ptr::null());
+                PostQuitMessage(0);
+            }
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },

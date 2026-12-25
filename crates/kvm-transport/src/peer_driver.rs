@@ -56,8 +56,9 @@ fn handle_incoming_fast(
         debug!(%peer_addr, "closing connection from untrusted peer");
         return;
     }
+    // Two peers avoid duplicate TCP links by letting the lexicographically smaller DeviceId dial.
     if peer_id.0 > inner.local_id.0 {
-        debug!(%peer_addr, "closing non-canonical duplicate initiated by larger device id");
+        debug!(%peer_addr, "closing duplicate link initiated by larger device id");
         return;
     }
     register_active(inner, peer_id, peer_addr, stream, false);
@@ -75,9 +76,10 @@ fn register_active(
         return;
     }
     if state.links.contains_key(&peer_id) {
-        debug!(%peer_addr, "duplicate fast link for peer; keeping existing canonical link");
+        debug!(%peer_addr, "duplicate fast link for peer; keeping existing primary link");
         return;
     }
+    // Monotonic link generation counter so late cleanup from an older connection never drops a newer reconnect.
     state.next_epoch = state.next_epoch.wrapping_add(1);
     let epoch = state.next_epoch;
     let link = PeerLink::spawn(stream, peer_id, peer_addr, inner.link_config());
@@ -229,7 +231,7 @@ pub(crate) fn start_dial(inner: &Arc<PeerPoolInner>, peer_id: DeviceId, force: b
         let mut connected = None;
         let mut last_err: Option<TransportError> = None;
         for addr in addrs {
-            match inner.backend.dial_fast(addr, context.clone()).await {
+            match inner.backend.dial_fast(addr, peer_id, context.clone()).await {
                 Ok(stream) => {
                     connected = Some((addr, stream));
                     break;
@@ -249,7 +251,7 @@ pub(crate) fn start_dial(inner: &Arc<PeerPoolInner>, peer_id: DeviceId, force: b
                 if inner.local_id.0 < peer_id.0 {
                     register_active(&inner, peer_id, peer_addr, stream, true);
                 } else {
-                    debug!(%peer_addr, "gracefully closing non-canonical manual connection");
+                    debug!(%peer_addr, "gracefully closing duplicate manual connection (larger device id waits for peer)");
                     drop(stream);
                 }
             }

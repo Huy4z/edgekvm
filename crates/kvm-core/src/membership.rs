@@ -5,7 +5,7 @@
 //! 必须通过 6 位配对码重新配对才可清掉墓碑重新入群。
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use kvm_proto::{DeviceId, Frame, WireMember};
 
@@ -15,6 +15,8 @@ pub enum MembershipSyncOutcome {
     Accepted {
         /// 需要单跳转发给其他已连接在线成员的同步帧。
         forward: Frame,
+        /// 本机包含远端缺失的本地成员且完成并集合并后，需要回推给发送方的合并同步帧。
+        reply: Option<Frame>,
         /// 本次新被标记撤销墓碑的设备列表（调用方应立刻断开连接）。
         newly_revoked: Vec<DeviceId>,
         /// 因关闭「允许群内其他设备引入新设备」而进入待审批列表的成员。
@@ -109,13 +111,16 @@ impl MembershipState {
         Frame::MembershipSync { rev: self.rev, author_id: self.author_id, members: self.members() }
     }
 
-    /// 本机通过 6 位配对码完成直接配对：清除旧墓碑/待审批、递增版本并产出广播帧。
+    /// 本机通过 6 位配对码完成直接配对：清除旧墓碑/待审批、恢复本机活跃状态、递增版本并产出广播帧。
     pub fn pair_device(
         &mut self,
         device_id: DeviceId,
         display_name: impl Into<String>,
         last_addrs: Vec<String>,
     ) -> Frame {
+        if let Some(local) = self.members.get_mut(&self.local_device.0) {
+            local.revoked = false;
+        }
         self.pending_approval.remove(&device_id.0);
         self.members.insert(
             device_id.0,
@@ -225,8 +230,28 @@ impl MembershipState {
             }
         }
 
+        let remote_ids: BTreeSet<[u8; 32]> = remote_members.iter().map(|m| m.device_id.0).collect();
+        let all_remote_accepted =
+            remote_members.iter().all(|rm| rm.revoked || self.members.contains_key(&rm.device_id.0));
+        let has_local_only_member = !self.is_revoked(&self.local_device)
+            && all_remote_accepted
+            && self.members.values().any(|m| !m.revoked && !remote_ids.contains(&m.device_id.0));
+
+        if has_local_only_member {
+            self.bump_local_rev();
+            let merged = self.sync_frame();
+            return MembershipSyncOutcome::Accepted {
+                forward: merged.clone(),
+                reply: Some(merged),
+                newly_revoked,
+                newly_pending,
+                newly_trusted,
+            };
+        }
+
         MembershipSyncOutcome::Accepted {
             forward: Frame::MembershipSync { rev, author_id, members: remote_members },
+            reply: None,
             newly_revoked,
             newly_pending,
             newly_trusted,

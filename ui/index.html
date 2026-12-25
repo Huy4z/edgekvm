@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>EdgeKVM 控制界面</title>
 <link rel="stylesheet" href="/styles.css">
+<link rel="stylesheet" href="/components.css">
 <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -39,6 +40,10 @@
   </section>
 
   <div class="banner-stack" id="bannerStack">
+    <section class="banner banner-amber hidden" id="limitationBanner" role="status">
+      <strong>输入捕获限制提示</strong>
+      <span id="limitationText"></span>
+    </section>
     <section class="banner banner-amber hidden" id="firewallBanner" role="alert">
       <strong>防火墙自检提示</strong>
       <span id="firewallText">本机防火墙可能阻止发现，请放行专用网络上的 EdgeKVM 端口</span>
@@ -133,6 +138,14 @@
           <label class="switch-row"><input type="checkbox" id="swAllowIncoming"><span>允许接收键鼠控制</span></label>
           <label class="switch-row"><input type="checkbox" id="swAllowClipboard"><span>允许同步文本剪贴板</span></label>
           <label class="switch-row"><input type="checkbox" id="swAllowIntroduced"><span>允许群内其他设备引入新设备</span></label>
+        </div>
+        <div class="panel-body">
+          <form id="clipboardMaxForm" class="inline-form">
+            <label class="control-label" for="clipboardMaxMb">文本剪贴板上限（MB）</label>
+            <input id="clipboardMaxMb" type="number" min="1" max="64" step="1" inputmode="numeric" aria-label="文本剪贴板上限（MB）">
+            <button type="submit" class="btn btn-small">保存上限</button>
+          </form>
+          <p class="hint" id="clipboardMaxHint">当前上限 4 MB（允许范围 1–64 MB）。</p>
         </div>
         <p class="hint panel-note">每台设备的权限由本机开关独立决定，不依赖中心角色；改动立即对全群生效。</p>
       </section>

@@ -1,4 +1,4 @@
-//! 信任设备群状态机输出动作（sans-IO 边界契约）。
+//! 信任设备群状态机输出动作（不直接执行网络或系统 IO，由上层统一落地）。
 
 use kvm_event::InputEvent;
 use kvm_proto::{ClipboardRejectReason, ControlChannel, DeviceId, Frame, RevokeReason, ScreenId, WireMember};

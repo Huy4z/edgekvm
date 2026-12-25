@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -56,7 +57,7 @@ impl Default for PeerPoolConfig {
     }
 }
 
-/// Public snapshot of one active canonical fast-control link.
+/// Public snapshot of one active fast-control link (initiated by the smaller DeviceId to prevent duplicates).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerInfo {
     pub device_id: DeviceId,
@@ -80,6 +81,7 @@ pub enum DisconnectReason {
 }
 
 pub(crate) struct ActiveLink {
+    /// Monotonic generation ID distinguishing this link from older/newer reconnects.
     pub(crate) epoch: u64,
     pub(crate) sender: PeerLinkSender,
     pub(crate) peer_addr: SocketAddr,
@@ -99,6 +101,7 @@ pub(crate) struct PoolState {
 pub(crate) struct PeerPoolInner {
     pub(crate) local_id: DeviceId,
     pub(crate) config: PeerPoolConfig,
+    pub(crate) max_clipboard_bytes: Arc<AtomicUsize>,
     pub(crate) identity: Arc<Identity>,
     pub(crate) backend: Arc<dyn TransportBackend>,
     pub(crate) trusted: TrustedSet,
@@ -124,7 +127,7 @@ impl PeerPoolInner {
 
     pub(crate) fn slow_config(&self) -> SlowLinkConfig {
         SlowLinkConfig {
-            max_clipboard_bytes: self.config.max_clipboard_bytes,
+            max_clipboard_bytes: self.max_clipboard_bytes.load(Ordering::Relaxed),
             send_queue: self.config.slow_send_queue_capacity.max(1),
             chunk_bytes: self.config.clipboard_chunk_bytes.max(1),
         }
@@ -182,9 +185,11 @@ impl PeerPool {
         let (inbox_tx, inbox_rx) = mpsc::unbounded_channel();
         let (slow_tx, slow_rx) = mpsc::unbounded_channel();
         let (pairing_tx, pairing_rx) = mpsc::unbounded_channel();
+        let max_clipboard_bytes = Arc::new(AtomicUsize::new(config.max_clipboard_bytes));
         let inner = Arc::new(PeerPoolInner {
             local_id,
             config,
+            max_clipboard_bytes,
             identity,
             backend,
             trusted,
@@ -230,6 +235,19 @@ impl PeerPool {
         self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).links.contains_key(&device_id)
     }
 
+    pub fn is_trusted(&self, device_id: DeviceId) -> bool {
+        self.inner.trusted.is_device_trusted(device_id)
+    }
+
+    /// Dynamically update the text clipboard size cap applied to subsequent slow channels.
+    pub fn set_max_clipboard_bytes(&self, max_bytes: usize) {
+        self.inner.max_clipboard_bytes.store(max_bytes, Ordering::Relaxed);
+    }
+
+    pub fn max_clipboard_bytes(&self) -> usize {
+        self.inner.max_clipboard_bytes.load(Ordering::Relaxed)
+    }
+
     /// Add or update a trusted peer device and its candidate listening addresses.
     pub fn upsert_trusted_peer(&self, device_id: DeviceId, addrs: impl IntoIterator<Item = SocketAddr>) {
         if device_id == self.inner.local_id {
@@ -260,6 +278,19 @@ impl PeerPool {
         }
         if self.inner.local_id.0 < device_id.0 {
             crate::peer_driver::start_dial(&self.inner, device_id, false);
+        }
+    }
+
+    /// Drop only the active fast-control link for a transient fault (keeping trust & cached addresses for reconnect).
+    pub fn disconnect_peer(&self, device_id: DeviceId, reason: DisconnectReason) {
+        let removed = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.links.remove(&device_id)
+        };
+        if let Some(link) = removed {
+            link.driver.abort();
+            drop(link.sender);
+            let _ = self.inner.events_tx.send(PeerEvent::Disconnected { device_id, reason });
         }
     }
 
@@ -303,7 +334,7 @@ impl PeerPool {
         Ok(())
     }
 
-    /// Manually dial a trusted peer. Non-canonical duplicates are closed gracefully.
+    /// Manually dial a trusted peer. Duplicate links from the larger DeviceId are closed gracefully.
     pub fn connect_peer(&self, device_id: DeviceId) -> Result<(), TransportError> {
         if device_id == self.inner.local_id {
             return Err(TransportError::Protocol("cannot connect to local device".to_string()));
@@ -374,7 +405,7 @@ impl PeerPool {
         let context = self.inner.transport_context();
         let mut last_err = None;
         for addr in addrs {
-            match self.inner.backend.dial_slow(addr, context.clone()).await {
+            match self.inner.backend.dial_slow(addr, device_id, context.clone()).await {
                 Ok(stream) => {
                     if !self.inner.trusted.is_device_trusted(device_id) {
                         return Err(TransportError::Untrusted);

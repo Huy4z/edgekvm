@@ -10,19 +10,19 @@ fn group(screens: Vec<Screen>, primary: &str) -> DisplayGroup {
     DisplayGroup::new(DeviceId([1; 32]), ScreenId::from(primary), screens)
 }
 
-fn contour_barriers(group: &DisplayGroup) -> Vec<BarrierSegment> {
+fn contour_barriers(group: &DisplayGroup) -> Vec<EdgePortalSegment> {
     outer_contour_segments(group)
         .iter()
         .enumerate()
-        .map(|(i, seg)| BarrierSegment::from_contour(format!("edge-{i}"), seg))
+        .map(|(i, seg)| EdgePortalSegment::from_contour(format!("edge-{i}"), seg))
         .collect()
 }
 
-fn segment(edge_id: &str, screen_id: &str, side: EdgeSide, x1: i32, y1: i32, x2: i32, y2: i32) -> BarrierSegment {
-    BarrierSegment { edge_id: edge_id.into(), screen_id: ScreenId::from(screen_id), side, x1, y1, x2, y2 }
+fn segment(edge_id: &str, screen_id: &str, side: EdgeSide, x1: i32, y1: i32, x2: i32, y2: i32) -> EdgePortalSegment {
+    EdgePortalSegment { edge_id: edge_id.into(), screen_id: ScreenId::from(screen_id), side, x1, y1, x2, y2 }
 }
 
-fn has_barrier(barriers: &[PortalBarrier], side: EdgeSide, x1: i32, y1: i32, x2: i32, y2: i32) -> bool {
+fn has_barrier(barriers: &[PortalEdgeSegment], side: EdgeSide, x1: i32, y1: i32, x2: i32, y2: i32) -> bool {
     barriers.iter().any(|b| b.side == side && (b.x1, b.y1, b.x2, b.y2) == (x1, y1, x2, y2))
 }
 
@@ -30,9 +30,9 @@ fn has_barrier(barriers: &[PortalBarrier], side: EdgeSide, x1: i32, y1: i32, x2:
 fn inverted_t_outer_contour_never_submits_inner_seam_barrier() {
     // 倒 T：上方外接屏压在底部主屏中间，内接缝 y=120, x∈[74,182)。
     let g = group(vec![screen("top", 74, 0, 108, 120, 1000), screen("bottom", 0, 120, 256, 144, 1000)], "bottom");
-    let planned = plan_portal_barriers(&g, &contour_barriers(&g));
+    let planned = plan_edge_portals(&g, &contour_barriers(&g));
 
-    // 底部屏幕上缘被外接屏挡住的内接缝必须被拆分为左右两段外露屏障。
+    // 底部屏幕上缘被外接屏挡住的内接缝必须被拆分为左右两段外露共享边。
     assert!(has_barrier(&planned, EdgeSide::Top, 0, 120, 73, 120));
     assert!(has_barrier(&planned, EdgeSide::Top, 182, 120, 255, 120));
     assert!(!has_barrier(&planned, EdgeSide::Bottom, 74, 120, 181, 120));
@@ -59,22 +59,22 @@ fn malicious_inner_seam_candidates_are_filtered_and_split() {
         // 整条底边横跨内接缝：必须拆成外露的两段。
         segment("span", "bottom", EdgeSide::Top, 0, 120, 256, 120),
     ];
-    let planned = plan_portal_barriers(&g, &seams);
+    let planned = plan_edge_portals(&g, &seams);
     assert_eq!(planned.len(), 2);
     assert_eq!(
         planned.iter().map(|b| (b.x1, b.y1, b.x2, b.y2)).collect::<Vec<_>>(),
         vec![(0, 120, 73, 120), (182, 120, 255, 120)]
     );
     assert!(planned.iter().all(|b| b.edge_id == "span"));
-    assert_eq!(planned[0].barrier_id, 1);
-    assert_eq!(planned[1].barrier_id, 2);
+    assert_eq!(planned[0].portal_id, 1);
+    assert_eq!(planned[1].portal_id, 2);
 }
 
 #[test]
 fn l_shape_outer_contour_excludes_vertical_inner_seam() {
     // L 形：左侧竖屏 (0,0,60,240) + 右下横屏 (60,160,200,80)，内接缝 x=60, y∈[160,240)。
     let g = group(vec![screen("left", 0, 0, 60, 240, 1000), screen("bottom", 60, 160, 200, 80, 1000)], "left");
-    let planned = plan_portal_barriers(&g, &contour_barriers(&g));
+    let planned = plan_edge_portals(&g, &contour_barriers(&g));
     assert!(has_barrier(&planned, EdgeSide::Right, 60, 0, 60, 159));
     assert!(!has_barrier(&planned, EdgeSide::Right, 60, 160, 60, 239));
     assert!(!planned.iter().any(|b| b.side == EdgeSide::Left && b.screen_id == ScreenId::from("bottom")));
@@ -92,7 +92,7 @@ fn segments_are_clipped_and_converted_to_inclusive_portal_endpoints() {
         segment("bad-side", "main", EdgeSide::Right, 1919, 0, 1919, 10),
         segment("missing", "ghost", EdgeSide::Top, 0, 0, 10, 0),
     ];
-    let planned = plan_portal_barriers(&g, &candidates);
+    let planned = plan_edge_portals(&g, &candidates);
     assert_eq!(
         planned.iter().map(|b| (b.edge_id.as_str(), b.x1, b.y1, b.x2, b.y2)).collect::<Vec<_>>(),
         vec![("right", 1920, 0, 1920, 1079), ("top", 0, 0, 1919, 0), ("left-part", 0, 10, 0, 19),]
@@ -103,7 +103,7 @@ fn segments_are_clipped_and_converted_to_inclusive_portal_endpoints() {
 fn fractional_scaling_and_portrait_screen_use_logical_coordinates() {
     // 4K@150% 主屏 = 2560x1440；左侧 1080p 竖屏 = 1080x1920。
     let g = group(vec![screen("eDP-1", 0, 0, 2560, 1440, 1500), screen("DP-1", -1080, 0, 1080, 1920, 1000)], "eDP-1");
-    let planned = plan_portal_barriers(&g, &contour_barriers(&g));
+    let planned = plan_edge_portals(&g, &contour_barriers(&g));
     assert!(has_barrier(&planned, EdgeSide::Right, 2560, 0, 2560, 1439));
     assert!(has_barrier(&planned, EdgeSide::Bottom, 0, 1440, 2559, 1440));
     // 竖屏与横屏之间 x=0, y∈[0,1440) 是内接缝，禁止出现。
@@ -133,8 +133,8 @@ fn anti_bounce_release_offsets_inward_for_all_four_edges() {
 #[test]
 fn barrier_zero_and_unknown_id_resolve_to_nearest_segment() {
     let barriers = vec![
-        PortalBarrier {
-            barrier_id: 1,
+        PortalEdgeSegment {
+            portal_id: 1,
             edge_id: "right".into(),
             screen_id: ScreenId::from("main"),
             side: EdgeSide::Right,
@@ -143,8 +143,8 @@ fn barrier_zero_and_unknown_id_resolve_to_nearest_segment() {
             x2: 1920,
             y2: 1079,
         },
-        PortalBarrier {
-            barrier_id: 2,
+        PortalEdgeSegment {
+            portal_id: 2,
             edge_id: "top".into(),
             screen_id: ScreenId::from("main"),
             side: EdgeSide::Top,
@@ -154,16 +154,16 @@ fn barrier_zero_and_unknown_id_resolve_to_nearest_segment() {
             y2: 0,
         },
     ];
-    assert_eq!(resolve_triggered_barrier(&barriers, 2, 0.0, 0.0).unwrap().edge_id, "top");
-    assert_eq!(resolve_triggered_barrier(&barriers, 0, 1925.0, 500.0).unwrap().edge_id, "right");
-    assert_eq!(resolve_triggered_barrier(&barriers, 99, 300.0, 1.0).unwrap().edge_id, "top");
-    assert!(resolve_triggered_barrier(&[], 0, 0.0, 0.0).is_none());
+    assert_eq!(resolve_triggered_portal(&barriers, 2, 0.0, 0.0).unwrap().edge_id, "top");
+    assert_eq!(resolve_triggered_portal(&barriers, 0, 1925.0, 500.0).unwrap().edge_id, "right");
+    assert_eq!(resolve_triggered_portal(&barriers, 99, 300.0, 1.0).unwrap().edge_id, "top");
+    assert!(resolve_triggered_portal(&[], 0, 0.0, 0.0).is_none());
 }
 
 #[test]
 fn activation_norm_pos_is_clamped_to_thousand() {
-    let vertical = PortalBarrier {
-        barrier_id: 1,
+    let vertical = PortalEdgeSegment {
+        portal_id: 1,
         edge_id: "right".into(),
         screen_id: ScreenId::from("main"),
         side: EdgeSide::Right,
@@ -177,4 +177,26 @@ fn activation_norm_pos_is_clamped_to_thousand() {
     assert_eq!(activation_norm_pos_milli(&vertical, 2000.0, 100.0 + 999.0 / 2.0), 500);
     assert_eq!(activation_norm_pos_milli(&vertical, 2000.0, 500.0), 400);
     assert_eq!(activation_norm_pos_milli(&vertical, 2000.0, 5000.0), 1000);
+}
+
+#[test]
+fn screen_local_to_desktop_global_applies_secondary_monitor_offset() {
+    let g = group(
+        vec![
+            screen("primary", 0, 0, 1920, 1080, 1000),
+            screen("right-high", 1920, -200, 2560, 1440, 1500),
+            screen("left-portrait", -1080, 300, 1080, 1920, 1000),
+        ],
+        "primary",
+    );
+    assert_eq!(screen_local_to_desktop_global(&g, &ScreenId::from("primary"), 100, 200), (100, 200));
+    assert_eq!(screen_local_to_desktop_global(&g, &ScreenId::from("right-high"), 10, 500), (1930, 300));
+    assert_eq!(screen_local_to_desktop_global(&g, &ScreenId::from("left-portrait"), 20, 40), (-1060, 340));
+    assert_eq!(screen_local_to_desktop_global(&g, &ScreenId::from("unknown"), 55, 66), (55, 66));
+
+    // Release on secondary monitor must offset local coordinates into global space before anti-bounce clamping.
+    let (gx, gy) = screen_local_to_desktop_global(&g, &ScreenId::from("right-high"), 2560, 720);
+    let released =
+        anti_bounce_release(g.screen(&ScreenId::from("right-high")).unwrap(), EdgeSide::Right, gx as f64, gy as f64);
+    assert_eq!(released, (1920 + 2560 - 2, -200 + 720));
 }

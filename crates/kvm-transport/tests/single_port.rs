@@ -34,7 +34,7 @@ async fn single_port_dispatches_pairing_and_business_roles_without_mixing() {
         trusted: TrustedSet::from_device_ids([b_id]),
         handshake_timeout: Duration::from_millis(800),
     };
-    assert!(TcpTlsBackend::new().dial_fast(addr, untrusted_ctx).await.is_err());
+    assert!(TcpTlsBackend::new().dial_fast(addr, b_id, untrusted_ctx).await.is_err());
     assert!(pool.connected_peers().is_empty());
 
     // Pairing ALPN routes to the pairing handler queue, never to fast/slow channels.
@@ -91,7 +91,7 @@ async fn single_port_dispatches_pairing_and_business_roles_without_mixing() {
 
     // After trust sync, a strict business fast stream works on the same port.
     pool.sync_trust_store(&trust_b).unwrap();
-    let fast_stream = raw_dial(identity_a.clone(), [b_id], addr, ChannelRole::FastControl).await;
+    let fast_stream = raw_dial(identity_a.clone(), b_id, [b_id], addr, ChannelRole::FastControl).await;
     let fast_link = PeerLink::spawn(fast_stream, a_id, addr, PeerLinkConfig::default());
     let frame = Frame::Input { seq: 1, ts_us: 2, event: InputEvent::Key { code: 30, pressed: true } };
     fast_link.try_send(frame.clone()).unwrap();

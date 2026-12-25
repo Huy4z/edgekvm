@@ -33,7 +33,7 @@ pub enum LayoutSyncOutcome {
     RejectedInvalid(LayoutError),
 }
 
-/// 收到远端 `LayoutDigest` 后的反熵比对结果。
+/// 收到远端 `LayoutDigest` 后的版本摘要比对结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DigestOutcome {
     UpToDate,
@@ -110,7 +110,7 @@ impl LayoutSync {
         }
     }
 
-    /// 构造当前的 `LayoutDigest` 反熵帧。
+    /// 构造当前的 `LayoutDigest` 版本摘要帧（用于建连后校验排布是否一致）。
     pub fn digest_frame(&self) -> Frame {
         Frame::LayoutDigest {
             rev: self.workspace.layout.rev,
@@ -122,6 +122,28 @@ impl LayoutSync {
     /// 构造本机当前的 `DisplayGroupUpdate` 帧。
     pub fn local_display_group_frame(&self) -> Option<Frame> {
         self.workspace.group(&self.local_device).cloned().map(|g| Frame::DisplayGroupUpdate(WireDisplayGroup::from(g)))
+    }
+
+    /// 构造本机已知的全部 `DisplayGroupUpdate` 帧（本机优先，其余按 `DeviceId` 排序，跳过 `exclude`）。
+    ///
+    /// 新建连的设备在收到高版本 `LayoutSnapshot` 前就能获知当前离线第三方设备的本机屏组，
+    /// 避免因缺少该第三方屏组而拒绝合法快照。
+    pub fn known_display_group_frames(&self, exclude: Option<DeviceId>) -> Vec<Frame> {
+        let mut out = Vec::new();
+        if let Some(local) = self.workspace.group(&self.local_device) {
+            out.push(Frame::DisplayGroupUpdate(WireDisplayGroup::from(local.clone())));
+        }
+        let mut others: Vec<DisplayGroup> = self
+            .workspace
+            .groups()
+            .filter(|g| g.device_id != self.local_device && exclude != Some(g.device_id))
+            .cloned()
+            .collect();
+        others.sort_by_key(|g| g.device_id.0);
+        for g in others {
+            out.push(Frame::DisplayGroupUpdate(WireDisplayGroup::from(g)));
+        }
+        out
     }
 
     /// 在工作区中添加一台设备（用于初始化或测试摆放），若已存在则报错。
@@ -183,6 +205,29 @@ impl LayoutSync {
         Ok(DisplayGroupOutcome::Added { x, y })
     }
 
+    /// 接收其他可信成员代为同步的离线第三方设备缓存屏组（强制标记为离线，且绝不覆盖本机）。
+    pub fn apply_cached_display_group(
+        &mut self,
+        mut wire: WireDisplayGroup,
+    ) -> Result<DisplayGroupOutcome, LayoutError> {
+        if wire.device_id == self.local_device {
+            return Ok(DisplayGroupOutcome::RejectedWrongAuthor);
+        }
+        wire.online = false;
+        if let Some(existing) = self.workspace.group(&wire.device_id) {
+            if wire.display_rev <= existing.display_rev {
+                return Ok(DisplayGroupOutcome::IgnoredStale);
+            }
+            let res = self.workspace.update_display_group(DisplayGroup::from(wire))?;
+            return Ok(DisplayGroupOutcome::Updated(res));
+        }
+
+        let group = DisplayGroup::from(wire);
+        let (x, y) = self.find_non_overlapping_origin(&group);
+        self.workspace.add_device(group, x, y)?;
+        Ok(DisplayGroupOutcome::Added { x, y })
+    }
+
     /// 按 `(rev, author_id)` 全序收敛远端整份 `LayoutSnapshot`。
     pub fn apply_remote_snapshot(
         &mut self,
@@ -214,7 +259,7 @@ impl LayoutSync {
         LayoutSyncOutcome::Accepted { forward: Frame::LayoutSnapshot { rev, author_id, groups }, conflict }
     }
 
-    /// 反熵比对远端 `LayoutDigest`。
+    /// 对比远端 `LayoutDigest` 的版本号与作者，决定是拉取快照、回推快照还是保持现状。
     pub fn on_remote_digest(&self, rev: u64, author_id: DeviceId, _sha256: [u8; 32]) -> DigestOutcome {
         match (rev, author_id.0).cmp(&(self.workspace.layout.rev, self.workspace.layout.author_id.0)) {
             Ordering::Greater => DigestOutcome::NeedSnapshot(Frame::LayoutRequest),

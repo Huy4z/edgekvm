@@ -5,7 +5,7 @@ use kvm_layout::DisplayGroup;
 use kvm_proto::ScreenId;
 
 use crate::{
-    BarrierSegment, CaptureCapabilities, CaptureEvent, ClipboardChange, DisplayGroupProvider, EdgeInputCapture,
+    CaptureCapabilities, CaptureEvent, ClipboardChange, DisplayGroupProvider, EdgeInputCapture, EdgePortalSegment,
     GrabMask, InputInjector, PlatformError, TextClipboard,
 };
 
@@ -49,7 +49,7 @@ impl EdgeInputCapture for WindowsEdgeCapture {
         Err(PlatformError::Unsupported(UNSUPPORTED_CAPTURE))
     }
 
-    fn update_barriers(&mut self, _segments: &[BarrierSegment]) -> Result<(), PlatformError> {
+    fn update_edge_portals(&mut self, _segments: &[EdgePortalSegment]) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported(UNSUPPORTED_CAPTURE))
     }
 

@@ -45,6 +45,19 @@ pub fn discover_local_interfaces() -> Result<Vec<DiscoveryInterface>, TransportE
     Ok(out)
 }
 
+/// 判断某条合法发现回包是否能证明局域网 UDP 端口未被防火墙阻断。
+///
+/// 本机回环地址（`127.0.0.0/8` / `::1`）通常不受外部防火墙策略约束，因此不能用来清掉防火墙告警；
+/// 只有来自非回环局域网地址的回包（包含本机响应器经物理网卡收到自发广播后的回包或其他局域网设备回包）才有效。
+pub fn counts_as_lan_firewall_feedback(source: IpAddr) -> bool {
+    !source.is_loopback()
+}
+
+/// 根据物理网卡探测情况与非回环局域网回包数量，计算是否展示防火墙告警。
+pub fn compute_firewall_warning(probed_interfaces: usize, probes_sent: usize, lan_responses: usize) -> bool {
+    probed_interfaces == 0 || probes_sent == 0 || lan_responses == 0
+}
+
 /// 真实 UDP 发现通道，同时持有监听探测请求的响应任务。
 pub struct UdpDiscovery {
     config: Arc<DiscoveryConfig>,
@@ -132,10 +145,6 @@ impl UdpDiscovery {
             }
         }
 
-        // 回环自检：本机 responder 能收到并回复，才说明本地 UDP 通道未被防火墙/绑定问题掐断。
-        if probes_sent > 0 {
-            workers.push(spawn_loopback_self_probe(probe_bytes.clone(), self.udp_port, deadline, tx.clone()));
-        }
         drop(tx);
         if probes_sent == 0 {
             for worker in workers {
@@ -144,7 +153,7 @@ impl UdpDiscovery {
             return Ok(DiscoveryReport { peers: Vec::new(), firewall_warning: true, probed_interfaces });
         }
 
-        let mut responses_total = 0usize;
+        let mut lan_responses = 0usize;
         let mut per_source: HashMap<IpAddr, usize> = HashMap::new();
         let mut peers: Vec<DiscoveredPeer> = Vec::new();
         loop {
@@ -166,7 +175,9 @@ impl UdpDiscovery {
                     if packet.kind != DiscoveryPacketKind::Response || packet.request_id != request_id {
                         continue;
                     }
-                    responses_total += 1;
+                    if counts_as_lan_firewall_feedback(source.ip()) {
+                        lan_responses += 1;
+                    }
                     if packet.device_id == self.config.device_id {
                         continue;
                     }
@@ -192,7 +203,11 @@ impl UdpDiscovery {
         for worker in workers {
             worker.abort();
         }
-        Ok(DiscoveryReport { peers, firewall_warning: responses_total == 0, probed_interfaces })
+        Ok(DiscoveryReport {
+            peers,
+            firewall_warning: compute_firewall_warning(probed_interfaces, probes_sent, lan_responses),
+            probed_interfaces,
+        })
     }
 }
 
@@ -206,60 +221,6 @@ impl LanDiscovery for UdpDiscovery {
     fn scan(&self, timeout: Duration) -> BoxFuture<'_, Result<DiscoveryReport, TransportError>> {
         Box::pin(async move { self.scan_inner(timeout).await })
     }
-}
-
-fn spawn_loopback_self_probe(
-    probe: Vec<u8>,
-    udp_port: u16,
-    deadline: Instant,
-    tx: mpsc::Sender<(Vec<u8>, SocketAddr)>,
-) -> JoinHandle<()> {
-    tokio::spawn(async move {
-        let bind_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let std_socket = match StdUdpSocket::bind(bind_addr) {
-            Ok(socket) => socket,
-            Err(e) => {
-                debug!("discovery loopback bind failed: {e}");
-                return;
-            }
-        };
-        if std_socket.set_nonblocking(true).is_err() {
-            return;
-        }
-        let socket = match UdpSocket::from_std(std_socket) {
-            Ok(socket) => socket,
-            Err(e) => {
-                debug!("discovery loopback registration failed: {e}");
-                return;
-            }
-        };
-        let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), udp_port);
-        if let Err(e) = socket.send_to(&probe, target).await {
-            debug!("discovery loopback probe send failed: {e}");
-            return;
-        }
-        let mut buf = [0u8; RECV_BUF_LEN];
-        loop {
-            match timeout_at(deadline, socket.recv_from(&mut buf)).await {
-                Err(_) => return,
-                Ok(Ok((len, source))) => {
-                    let data = buf[..len.min(RECV_BUF_LEN)].to_vec();
-                    if tx.send((data, source)).await.is_err() {
-                        return;
-                    }
-                }
-                Ok(Err(e)) => {
-                    if e.raw_os_error() == Some(WINDOWS_MSG_SIZE_ERROR) {
-                        continue;
-                    }
-                    if Instant::now() >= deadline {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
-        }
-    })
 }
 
 fn spawn_receiver(socket: UdpSocket, deadline: Instant, tx: mpsc::Sender<(Vec<u8>, SocketAddr)>) -> JoinHandle<()> {
@@ -308,8 +269,8 @@ async fn run_responder(socket: Arc<UdpSocket>, config: Arc<DiscoveryConfig>) {
                 let allow = config.allow_discovery();
                 let trusted = config.is_trusted(packet.device_id);
                 let is_self = packet.device_id == config.device_id;
-                let self_loopback_probe = is_self && source.ip().is_loopback();
-                let respond = self_loopback_probe || trusted || (allow && !packet.is_trusted_probe);
+                let self_lan_probe = is_self && !source.ip().is_loopback();
+                let respond = self_lan_probe || trusted || (allow && !packet.is_trusted_probe);
                 if !respond {
                     continue;
                 }
@@ -339,5 +300,32 @@ async fn run_responder(socket: Arc<UdpSocket>, config: Arc<DiscoveryConfig>) {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv6Addr;
+
+    #[test]
+    fn loopback_responses_do_not_clear_firewall_warning_while_lan_responses_do() {
+        assert!(!counts_as_lan_firewall_feedback(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(!counts_as_lan_firewall_feedback(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert!(counts_as_lan_firewall_feedback(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))));
+
+        // Loopback-only response yields lan_responses == 0 -> firewall_warning MUST stay true.
+        let mut lan_responses = 0usize;
+        if counts_as_lan_firewall_feedback(IpAddr::V4(Ipv4Addr::LOCALHOST)) {
+            lan_responses += 1;
+        }
+        assert!(compute_firewall_warning(1, 2, lan_responses));
+
+        // Receiving a non-loopback LAN response clears firewall_warning.
+        if counts_as_lan_firewall_feedback(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20))) {
+            lan_responses += 1;
+        }
+        assert!(!compute_firewall_warning(1, 2, lan_responses));
+        assert!(compute_firewall_warning(0, 0, 1));
     }
 }

@@ -10,23 +10,22 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use kvm_core::{LocalClipboardOutcome, PeerGroupEngine};
 use kvm_platform::{
-    DisplayGroupProvider, EdgeInputCapture, GrabMask as PlatformGrabMask, InputInjector, TextClipboard,
+    DisplayGroupProvider, EdgeInputCapture, GrabMask as PlatformGrabMask, InputInjector, PlatformError, TextClipboard,
 };
 use kvm_proto::{DeviceId, WireMember};
 use kvm_transport::{
-    DiscoveryConfig, DiscoveryReport, Identity, LanDiscovery, LocalPairingInfo, PeerPool, SharedTrustStore, TrustStore,
-    UdpDiscovery,
+    DiscoveryConfig, Identity, LanDiscovery, LocalPairingInfo, PeerPool, SharedTrustStore, TrustStore, UdpDiscovery,
 };
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::{DaemonConfig, DaemonStateFile};
 use crate::daemon_actions::DaemonRuntime;
 use crate::daemon_clipboard::{ClipboardTaskEvent, LocalClipboardCache, spawn_receive_slow_link};
 use crate::daemon_events::{
-    handle_capture_event, handle_clipboard_task_event, handle_discovery_report, handle_pairing_event,
-    handle_peer_event, handle_peer_frame, maybe_trigger_discovery_reconnect,
+    DiscoveryScanMessage, handle_capture_event, handle_clipboard_task_event, handle_discovery_report,
+    handle_pairing_event, handle_peer_event, handle_peer_frame, maybe_trigger_discovery_reconnect,
 };
 use crate::daemon_handle::DaemonHandle;
 use crate::daemon_pairing::{PairingManager, PairingTaskEvent};
@@ -96,13 +95,14 @@ impl EdgeKvmDaemon {
     {
         let pool_identity = Identity::load_or_generate(&config.config_dir)
             .with_context(|| format!("load identity from {}", config.config_dir.display()))?;
-        let pairing_identity = Arc::new(
-            Identity::load_or_generate(&config.config_dir)
-                .with_context(|| format!("reload identity from {}", config.config_dir.display()))?,
-        );
+        let pairing_identity = Arc::new(pool_identity.clone());
         let local_id = pool_identity.fingerprint.device_id();
 
-        let state_file = DaemonStateFile::load_or_default(&config.state_path(), &config.display_name)?;
+        let state_exists = config.state_path().exists();
+        let mut state_file = DaemonStateFile::load_or_default(&config.state_path(), &config.display_name)?;
+        if !state_exists {
+            state_file.clipboard_max_bytes = config.clipboard_max_bytes;
+        }
         if config.display_name.is_empty() {
             config.display_name = state_file.display_name.clone();
         }
@@ -153,8 +153,13 @@ impl EdgeKvmDaemon {
             pairing_tx,
         );
 
-        let initial_barriers = crate::daemon_state::compute_local_barriers(engine.workspace(), &local_id);
-        let _ = platform.capture.update_barriers(&initial_barriers);
+        let initial_edge_portals = crate::daemon_state::compute_local_edge_portals(
+            engine.workspace(),
+            &local_id,
+            engine.routing().focus_locked,
+            engine.switches().can_share_outbound(),
+        );
+        let _ = platform.capture.update_edge_portals(&initial_edge_portals);
 
         let runtime = DaemonRuntime {
             config,
@@ -169,7 +174,7 @@ impl EdgeKvmDaemon {
             clipboard_tx,
             events_tx: events_tx.clone(),
             last_grab: PlatformGrabMask::NONE,
-            last_barriers: initial_barriers,
+            last_edge_portals: initial_edge_portals,
             recent_layout_conflict: None,
             last_discovery_reconnect: now,
             discovery_reconnect_inflight: false,
@@ -223,10 +228,11 @@ where
     I: InputInjector,
     B: TextClipboard,
 {
-    let (disc_tx, mut disc_rx) = mpsc::unbounded_channel::<DiscoveryReport>();
+    let (disc_tx, mut disc_rx) = mpsc::unbounded_channel::<DiscoveryScanMessage>();
     let mut tick = tokio::time::interval(rt.config.tick_interval.max(Duration::from_millis(10)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let pool = rt.pool.clone();
+    let mut clipboard_watch_enabled = true;
 
     loop {
         tokio::select! {
@@ -278,7 +284,7 @@ where
             }
             ce = clipboard_rx.recv() => {
                 if let Some(ce) = ce {
-                    handle_clipboard_task_event(&mut rt, ce).await;
+                    handle_clipboard_task_event(&mut rt, ce, &disc_tx).await;
                 }
             }
             dg = rt.platform.display.next_change() => {
@@ -288,7 +294,7 @@ where
                     match rt.engine.update_local_display_group(new_group) {
                         Ok((_res, actions)) => {
                             rt.apply_actions(actions, Instant::now()).await;
-                            rt.sync_barriers();
+                            rt.sync_edge_portals();
                             rt.persist_state();
                             rt.emit(DaemonEvent::StateChanged);
                         }
@@ -296,25 +302,37 @@ where
                     }
                 }
             }
-            clip = rt.platform.clipboard.next_change() => {
-                if let Ok(change) = clip {
-                    let (outcome, actions) = rt.engine.on_local_clipboard_changed(&change.text, false);
-                    match outcome {
-                        LocalClipboardOutcome::EmitOffer(meta) => {
-                            rt.clipboard_cache.store(meta.rev, change.text);
-                            rt.apply_actions(actions, Instant::now()).await;
+            clip = rt.platform.clipboard.next_change(), if clipboard_watch_enabled => {
+                match clip {
+                    Ok(change) => {
+                        let (outcome, actions) = rt.engine.on_local_clipboard_changed(&change.text, false);
+                        match outcome {
+                            LocalClipboardOutcome::EmitOffer(meta) => {
+                                rt.clipboard_cache.store(meta.rev, change.text);
+                                rt.apply_actions(actions, Instant::now()).await;
+                            }
+                            LocalClipboardOutcome::TooLarge { byte_len, max_bytes } => {
+                                rt.emit(DaemonEvent::ClipboardSkipped { byte_len, max_bytes });
+                            }
+                            _ => {}
                         }
-                        LocalClipboardOutcome::TooLarge { byte_len, max_bytes } => {
-                            rt.emit(DaemonEvent::ClipboardSkipped { byte_len, max_bytes });
-                        }
-                        _ => {}
+                    }
+                    Err(PlatformError::Unsupported(reason)) => {
+                        clipboard_watch_enabled = false;
+                        warn!(%reason, "clipboard watch unsupported by backend; disabling clipboard watch branch");
+                    }
+                    Err(err) => {
+                        clipboard_watch_enabled = false;
+                        warn!(error = %err, "clipboard watch ended with error; disabling clipboard watch branch");
                     }
                 }
             }
             report = disc_rx.recv() => {
                 rt.discovery_reconnect_inflight = false;
-                if let Some(report) = report {
-                    handle_discovery_report(&mut rt, report);
+                match report {
+                    Some(Ok(report)) => handle_discovery_report(&mut rt, report),
+                    Some(Err(err)) => debug!(error = %err, "background discovery reconnect scan failed"),
+                    None => {}
                 }
             }
             _ = tick.tick() => {

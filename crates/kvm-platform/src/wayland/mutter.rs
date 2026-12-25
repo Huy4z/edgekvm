@@ -1,6 +1,6 @@
 //! `org.gnome.Mutter.DisplayConfig.GetCurrentState` 纯逻辑解析器。
 //!
-//! 不依赖 D-Bus 库：把 Mutter 返回的物理显示器模式与逻辑显示器排布折算成
+//! 不依赖 D-Bus 库：把 Mutter 返回的物理屏幕模式与逻辑屏幕排布折算成
 //! [`DisplayGroup`]（逻辑视觉尺寸、缩放倍率、旋转与主屏标识）。
 
 use std::fmt;
@@ -18,7 +18,7 @@ pub enum MutterLayoutMode {
     Physical,
 }
 
-/// 单个物理显示器模式。
+/// 单个物理屏幕模式。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MutterMonitorMode {
     pub id: String,
@@ -31,7 +31,7 @@ pub struct MutterMonitorMode {
     pub is_preferred: bool,
 }
 
-/// 单个物理显示器。
+/// 单个物理屏幕。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MutterMonitor {
     pub connector: String,
@@ -43,7 +43,7 @@ pub struct MutterMonitor {
     pub display_name: Option<String>,
 }
 
-/// 单个逻辑显示器（可能由多块物理屏克隆组成）。
+/// 单个逻辑屏幕（可能由多块物理屏克隆组成）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct MutterLogicalMonitor {
     pub x: i32,
