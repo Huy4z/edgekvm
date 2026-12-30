@@ -1,4 +1,5 @@
 //! 一键自启、卸载清理与防火墙模板的自动化验证（纯逻辑 + 临时目录往返 + CLI 接缝）。
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

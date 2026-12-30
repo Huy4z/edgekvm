@@ -2,12 +2,15 @@
 
 use std::net::SocketAddr;
 
-use kvm_core::{FocusMode, LocalSwitches};
 use kvm_proto::{DeviceId, OsKind};
 use kvm_transport::{DiscoveredPeer, DiscoveryReport};
 use serde::{Deserialize, Serialize};
 
 use crate::config::device_id_to_hex;
+pub use crate::daemon_handle::{
+    MAX_CLIPBOARD_MAX_BYTES, MIN_CLIPBOARD_MAX_BYTES, RoutingPatch as RoutingUpdateRequest,
+    SwitchesPatch as SwitchesUpdateRequest,
+};
 
 /// 防火墙自检告警时的本地化提示文案（仅专用网络 + `edgekvm firewall --print` 引导）。
 pub const FIREWALL_GUIDANCE: &str = crate::firewall::FIREWALL_GUIDANCE;
@@ -105,57 +108,4 @@ pub struct DragDeviceRequest {
     pub device_id: String,
     pub x: i32,
     pub y: i32,
-}
-
-/// `POST /api/switches` 请求体：未提供的开关字段保留当前值。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SwitchesUpdateRequest {
-    #[serde(default)]
-    pub allow_discovery_and_pairing: Option<bool>,
-    #[serde(default)]
-    pub pause_local_sharing: Option<bool>,
-    #[serde(default)]
-    pub allow_incoming_control: Option<bool>,
-    #[serde(default)]
-    pub allow_clipboard_sync: Option<bool>,
-    #[serde(default)]
-    pub allow_peer_introduced_join: Option<bool>,
-}
-
-impl SwitchesUpdateRequest {
-    pub fn apply_to(self, mut base: LocalSwitches) -> LocalSwitches {
-        if let Some(v) = self.allow_discovery_and_pairing {
-            base.allow_discovery_and_pairing = v;
-        }
-        if let Some(v) = self.pause_local_sharing {
-            base.pause_local_sharing = v;
-        }
-        if let Some(v) = self.allow_incoming_control {
-            base.allow_incoming_control = v;
-        }
-        if let Some(v) = self.allow_clipboard_sync {
-            base.allow_clipboard_sync = v;
-        }
-        if let Some(v) = self.allow_peer_introduced_join {
-            base.allow_peer_introduced_join = v;
-        }
-        base
-    }
-}
-
-/// `POST /api/routing` 请求体：仅更新请求中显式提供的路由与剪贴板上限字段。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RoutingUpdateRequest {
-    #[serde(default)]
-    pub focus_mode: Option<FocusMode>,
-    #[serde(default)]
-    pub focus_locked: Option<bool>,
-    #[serde(default)]
-    pub edge_buffer: Option<bool>,
-    #[serde(default)]
-    pub edge_buffer_threshold: Option<i32>,
-    #[serde(default)]
-    pub shortcut_move_cursor: Option<bool>,
-    #[serde(default)]
-    pub clipboard_max_bytes: Option<usize>,
 }

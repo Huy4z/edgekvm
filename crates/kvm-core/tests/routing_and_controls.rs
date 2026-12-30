@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
 use std::time::{Duration, Instant};
 
 use kvm_core::{CoreAction, FocusMode, GrabMask, PeerGroupEngine};

@@ -1,8 +1,9 @@
 //! 内嵌控制界面静态资源：`ui/` 目录经 `include_str!` 直接打入后台引擎单二进制，
 //! 零外部 CDN、零前端构建链，仅由同源回环 HTTP 服务提供。
 
-/// 静态资源统一使用的严格同源 CSP。
-pub const STATIC_CONTENT_SECURITY_POLICY: &str = "default-src 'self'";
+/// 静态资源统一使用的严格同源与防点击劫持 CSP。
+pub const STATIC_CONTENT_SECURITY_POLICY: &str =
+    "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 /// 静态 HTML 响应类型。
 pub const HTML_CONTENT_TYPE: &str = "text/html; charset=utf-8";
 /// 静态 CSS 响应类型。

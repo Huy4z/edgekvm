@@ -1,4 +1,5 @@
 //! 本机回环上的端到端传输测试：双向认证成功、任一方不信任对方时数据进不来。
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::time::Duration;
 

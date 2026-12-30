@@ -160,20 +160,18 @@ impl PairingConnection {
     /// 从本次 TLS 1.3 握手导出材料动态派生 6 位配对码。
     pub fn derive_pairing_code(&self, local: DeviceId, peer: DeviceId) -> Result<PairingCode, TransportError> {
         let context = pairing_context(local, peer);
-        let raw = match self {
+        let raw_bytes = match self {
             Self::Server(stream) => stream
                 .get_ref()
                 .1
-                .export_keying_material(vec![0u8; 8], PAIRING_EXPORTER_LABEL, Some(&context))
+                .export_keying_material([0u8; 8], PAIRING_EXPORTER_LABEL, Some(&context))
                 .map_err(TransportError::Tls)?,
             Self::Client(stream) => stream
                 .get_ref()
                 .1
-                .export_keying_material(vec![0u8; 8], PAIRING_EXPORTER_LABEL, Some(&context))
+                .export_keying_material([0u8; 8], PAIRING_EXPORTER_LABEL, Some(&context))
                 .map_err(TransportError::Tls)?,
         };
-        let mut raw_bytes = [0u8; 8];
-        raw_bytes.copy_from_slice(&raw);
         Ok(PairingCode::from_raw(derive_code_raw(raw_bytes)))
     }
 
@@ -270,7 +268,7 @@ pub async fn connect_pairing(
     let tcp = timeout(handshake_timeout, TcpStream::connect(addr)).await.map_err(|_| TransportError::Timeout)??;
     tcp.set_nodelay(true)?;
     let connector = TlsConnector::from(setup.client.clone());
-    let name = ServerName::try_from("edgekvm").expect("static name");
+    let name = crate::tls::placeholder_server_name()?;
     let stream = timeout(handshake_timeout, connector.connect(name, tcp))
         .await
         .map_err(|_| TransportError::Timeout)?

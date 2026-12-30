@@ -205,8 +205,8 @@ function handleError(err) {
     dom.tokenGate.classList.remove('hidden');
     dom.tokenError.textContent =
       err.status === 401
-        ? '控制口令无效或已过期，请重新粘贴启动日志中的控制口令。'
-        : '当前来源不被本机控制界面接受，请使用启动日志中的回环地址打开。';
+        ? '控制口令无效或已过期，请从后台引擎打开的页面或交互式终端重新获取控制口令。'
+        : '当前来源不被本机控制界面接受，请使用后台引擎提供的本机回环地址打开。';
     dom.tokenError.classList.remove('hidden');
     return;
   }

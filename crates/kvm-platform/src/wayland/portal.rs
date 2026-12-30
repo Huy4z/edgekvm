@@ -184,8 +184,13 @@ pub fn empty_options() -> HashMap<&'static str, OwnedVariant> {
     HashMap::new()
 }
 
+#[expect(clippy::expect_used, reason = "in-memory non-FD zvariant values convert to OwnedVariant infallibly")]
+fn to_owned_variant(value: Variant<'static>) -> OwnedVariant {
+    OwnedVariant::try_from(value).expect("in-memory non-FD variant is infallible")
+}
+
 pub fn ov_str(value: &str) -> OwnedVariant {
-    OwnedVariant::try_from(Variant::from(value.to_owned())).expect("string is a valid variant")
+    to_owned_variant(Variant::from(value.to_owned()))
 }
 
 pub fn ov_bool(value: bool) -> OwnedVariant {
@@ -197,20 +202,20 @@ pub fn ov_u32(value: u32) -> OwnedVariant {
 }
 
 pub fn ov_u32_list(values: &[u32]) -> OwnedVariant {
-    OwnedVariant::try_from(Variant::from(values.to_vec())).expect("u32 array is a valid variant")
+    to_owned_variant(Variant::from(values.to_vec()))
 }
 
 pub fn ov_str_list(values: &[&str]) -> OwnedVariant {
     let owned: Vec<String> = values.iter().map(|v| (*v).to_owned()).collect();
-    OwnedVariant::try_from(Variant::from(owned)).expect("string array is a valid variant")
+    to_owned_variant(Variant::from(owned))
 }
 
 pub fn ov_position(x1: i32, y1: i32, x2: i32, y2: i32) -> OwnedVariant {
-    OwnedVariant::try_from(Variant::from((x1, y1, x2, y2))).expect("position tuple is a valid variant")
+    to_owned_variant(Variant::from((x1, y1, x2, y2)))
 }
 
 pub fn ov_cursor_position(x: f64, y: f64) -> OwnedVariant {
-    OwnedVariant::try_from(Variant::from((x, y))).expect("cursor position tuple is a valid variant")
+    to_owned_variant(Variant::from((x, y)))
 }
 
 pub fn get_str(map: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {

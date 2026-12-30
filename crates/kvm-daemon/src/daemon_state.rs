@@ -232,7 +232,7 @@ pub enum DaemonEvent {
     ClipboardRejected { from: DeviceId, rev: u64, reason: ClipboardRejectReason },
 }
 
-pub fn build_workspace_snapshot(ws: &Workspace) -> WorkspaceSnapshot {
+pub(crate) fn build_workspace_snapshot(ws: &Workspace) -> WorkspaceSnapshot {
     let mut groups: Vec<WireDisplayGroup> = ws.groups().cloned().map(WireDisplayGroup::from).collect();
     groups.sort_by_key(|g| g.device_id.0);
     let shared_edges: Vec<SharedEdgeSnapshot> = ws.shared_edges().iter().map(SharedEdgeSnapshot::from).collect();
@@ -245,7 +245,7 @@ pub fn build_workspace_snapshot(ws: &Workspace) -> WorkspaceSnapshot {
     }
 }
 
-pub fn build_daemon_snapshot(
+pub(crate) fn build_daemon_snapshot(
     engine: &PeerGroupEngine,
     pool: &PeerPool,
     trust: &SharedTrustStore,
@@ -257,12 +257,10 @@ pub fn build_daemon_snapshot(
     let local_id = engine.local_device();
     let connected_map: HashMap<DeviceId, SocketAddr> =
         pool.connected_peers().into_iter().map(|p| (p.device_id, p.peer_addr)).collect();
-    let trust_addrs: HashMap<DeviceId, Vec<String>> = trust
-        .read()
-        .map(|store| {
-            store.peers().map(|p| (p.device_id, p.last_addrs.iter().map(ToString::to_string).collect())).collect()
-        })
-        .unwrap_or_default();
+    let trust_addrs: HashMap<DeviceId, Vec<String>> = {
+        let store = crate::daemon_actions::lock_trust_read(trust);
+        store.peers().map(|p| (p.device_id, p.last_addrs.iter().map(ToString::to_string).collect())).collect()
+    };
 
     let mut peers = Vec::new();
     for member in engine.membership().members() {
@@ -332,7 +330,7 @@ pub fn build_daemon_snapshot(
 /// 计算本机外轮廓上需要向平台层注册的共享边线段（转换为本机屏组局部坐标，绝不包含设备内屏缝）。
 ///
 /// 当焦点锁定开启或禁止向外共享时返回空列表，避免门户在不可跨屏时拦截光标。
-pub fn compute_local_edge_portals(
+pub(crate) fn compute_local_edge_portals(
     ws: &Workspace,
     local_device: &DeviceId,
     focus_locked: bool,
@@ -357,4 +355,102 @@ pub fn compute_local_edge_portals(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex, RwLock};
+    use std::time::Instant;
+
+    use kvm_layout::{DisplayGroup, Screen};
+    use kvm_proto::ScreenKind;
+    use kvm_transport::{Identity, PeerPoolConfig, TrustStore, TrustedPeer};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct LogCapture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = LogCapture;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn snapshot_logs_warn_and_recovers_when_trust_lock_is_poisoned() {
+        let local_id_obj = Identity::generate().unwrap();
+        let local_id = local_id_obj.fingerprint.device_id();
+        let peer_id = DeviceId([9; 32]);
+        let peer_addr: SocketAddr = "192.168.10.22:24800".parse().unwrap();
+
+        let group = DisplayGroup::new(
+            local_id,
+            ScreenId::from("main"),
+            vec![Screen {
+                id: ScreenId::from("main"),
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+                scale_milli: 1000,
+                kind: ScreenKind::Single,
+            }],
+        );
+        let mut engine = PeerGroupEngine::new(local_id, "Local", group, Instant::now());
+        engine.pair_device(peer_id, "Peer", vec![]);
+
+        let pool = PeerPool::bind(local_id_obj, "127.0.0.1:0", PeerPoolConfig::default()).await.unwrap();
+        let dir = std::env::temp_dir().join(format!("edgekvm-poison-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut store = TrustStore::open(dir.join("trusted_peers.json")).unwrap();
+        store
+            .upsert_trusted(TrustedPeer {
+                device_id: peer_id,
+                display_name: "Peer".to_string(),
+                last_addrs: vec![peer_addr],
+                paired_at_unix: 1,
+                revoked: false,
+            })
+            .unwrap();
+        let trust: SharedTrustStore = Arc::new(RwLock::new(store));
+
+        // 故意在持写锁线程中触发 panic 使 RwLock 中毒。
+        let poison_target = trust.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_target.write().unwrap();
+            panic!("intentional poison for regression test");
+        })
+        .join();
+        assert!(trust.read().is_err(), "trust lock must be poisoned");
+
+        let capture = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(capture.clone()).finish();
+        let snap = tracing::subscriber::with_default(subscriber, || {
+            build_daemon_snapshot(&engine, &pool, &trust, "Local", Vec::new(), None, CaptureCapabilities::default())
+        });
+
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("WARN") && logs.contains("poisoned"),
+            "recovering a poisoned trust store lock must emit a WARN log, got: {logs:?}"
+        );
+        let peer = snap.peers.iter().find(|p| p.device_id == peer_id).expect("peer in snapshot");
+        assert!(peer.last_addrs.contains(&peer_addr.to_string()), "stored peer addr must still be recovered");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

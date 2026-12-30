@@ -6,7 +6,7 @@ mod sim_harness;
 use std::time::{Duration, Instant};
 
 use kvm_core::{FocusMode, LocalSwitches};
-use kvm_daemon::DaemonEvent;
+use kvm_daemon::{DaemonEvent, DaemonStateFile, RoutingPatch};
 use kvm_event::InputEvent;
 use kvm_event::keycode::KEY_A;
 use kvm_layout::Screen;
@@ -211,4 +211,68 @@ async fn four_device_group_display_hotplug_and_atomic_state_persistence_across_r
     b.shutdown().await;
     c.shutdown().await;
     d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clipboard_limit_syncs_from_state_and_routing_and_platform_too_large_keeps_watch_alive() {
+    let hub = InMemoryDiscoveryHub::new();
+    let cfg_dir = temp_config_dir("sc4-limit-a");
+    let mut cfg_a = fast_sim_config(cfg_dir.clone(), "Dev-A");
+    let persisted_limit = 8 * 1024 * 1024;
+    let mut saved = DaemonStateFile::default_for("Dev-A");
+    saved.clipboard_max_bytes = persisted_limit;
+    saved.save_atomic(&cfg_a.state_path()).unwrap();
+    // 即使 DaemonConfig 默认 4 MiB，启动时也必须以持久化的 daemon_state.json 为准同步给平台层。
+    cfg_a.clipboard_max_bytes = DEFAULT_CLIPBOARD_MAX_BYTES;
+
+    let a = SimNode::spawn_with_config(&hub, cfg_a, vec![default_screen_1080p("main")]).await;
+    let b = SimNode::spawn(&hub, "sc4-limit-b", "Dev-B").await;
+
+    assert_eq!(
+        a.clipboard.max_bytes(),
+        Some(persisted_limit),
+        "startup must sync persisted clipboard_max_bytes to platform TextClipboard"
+    );
+
+    pair_nodes(&a, &b).await;
+    wait_group_converged(&[&a, &b]).await;
+
+    // 1) 通过运行时路由更新（POST /api/routing 同款路径）动态修改上限 -> 平台剪贴板立刻同步。
+    let updated_limit = 2 * 1024 * 1024;
+    a.handle
+        .update_routing(RoutingPatch { clipboard_max_bytes: Some(updated_limit), ..RoutingPatch::default() })
+        .await
+        .unwrap();
+    assert_eq!(
+        a.clipboard.max_bytes(),
+        Some(updated_limit),
+        "runtime update_routing must sync clipboard_max_bytes to platform TextClipboard"
+    );
+
+    // 2) 平台层流式读取提前截断并上报 ClipboardTooLarge -> 后台引擎必须发出 ClipboardSkipped。
+    let mut a_events = a.handle.subscribe();
+    a.clipboard.simulate_too_large(3 * 1024 * 1024, updated_limit).await;
+    let skipped = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match a_events.recv().await {
+                Ok(DaemonEvent::ClipboardSkipped { byte_len, max_bytes }) => return (byte_len, max_bytes),
+                Ok(_) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(err) => panic!("a event bus closed: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("daemon must emit ClipboardSkipped on platform ClipboardTooLarge");
+    assert_eq!(skipped, (3 * 1024 * 1024, updated_limit));
+
+    // 3) 平台超限事件不得关闭剪贴板监听分支：随后的正常小文本复制仍可成功广播给 B。
+    a.clipboard.simulate_external_change("still-alive-after-too-large").await;
+    wait_until("B receives normal clipboard offer after platform TooLarge", Duration::from_secs(3), || async {
+        b.handle.snapshot().await.map(|s| s.clipboard_pending_offer).unwrap_or(false)
+    })
+    .await;
+
+    a.shutdown().await;
+    b.shutdown().await;
 }

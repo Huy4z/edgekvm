@@ -141,20 +141,34 @@ pub fn select_linux_backend(probe: &LinuxEnvProbe) -> BackendDecision {
 pub struct LinuxPlatformConfig {
     pub device_id: DeviceId,
     pub config_dir: PathBuf,
+    pub max_clipboard_bytes: usize,
 }
 
 impl LinuxPlatformConfig {
     pub fn new(device_id: DeviceId, config_dir: impl Into<PathBuf>) -> Self {
-        Self { device_id, config_dir: config_dir.into() }
+        Self {
+            device_id,
+            config_dir: config_dir.into(),
+            max_clipboard_bytes: super::clipboard_logic::DEFAULT_MAX_CLIPBOARD_BYTES,
+        }
+    }
+
+    pub fn with_max_clipboard_bytes(mut self, max_bytes: usize) -> Self {
+        if max_bytes > 0 {
+            self.max_clipboard_bytes = max_bytes;
+        }
+        self
     }
 
     pub fn from_env(device_id: DeviceId) -> Self {
         let dir = SessionConfig::from_env().config_dir;
-        Self { device_id, config_dir: dir }
+        Self::new(device_id, dir)
     }
 
     pub fn session_config(&self) -> SessionConfig {
-        SessionConfig::new(&self.config_dir)
+        let mut session = SessionConfig::new(&self.config_dir);
+        session.max_clipboard_bytes = self.max_clipboard_bytes;
+        session
     }
 }
 
@@ -277,6 +291,13 @@ impl TextClipboard for LinuxTextClipboard {
         match self {
             Self::Wayland(clipboard) => clipboard.next_change().await,
             Self::Fallback(clipboard) => clipboard.next_change().await,
+        }
+    }
+
+    fn set_max_bytes(&mut self, max_bytes: usize) {
+        match self {
+            Self::Wayland(clipboard) => clipboard.set_max_bytes(max_bytes),
+            Self::Fallback(clipboard) => clipboard.set_max_bytes(max_bytes),
         }
     }
 }

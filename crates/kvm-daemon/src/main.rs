@@ -1,5 +1,7 @@
 //! EdgeKVM 命令行入口。
 
+#![forbid(unsafe_code)]
+
 use std::path::PathBuf;
 
 use anyhow::Result;

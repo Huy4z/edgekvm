@@ -105,12 +105,8 @@ fn max_payload_for_type(t: u8) -> Option<usize> {
 pub fn decode_header(h: [u8; PAIRING_HEADER_LEN]) -> Result<(u8, usize), ProtoError> {
     let t = h[0];
     let len = u16::from_be_bytes([h[2], h[3]]) as usize;
-    if len > MAX_FAST_FRAME_PAYLOAD {
-        return Err(ProtoError::BadLength { ty: t, len });
-    }
-    if let Some(max) = max_payload_for_type(t)
-        && len > max
-    {
+    let max = max_payload_for_type(t).ok_or(ProtoError::UnknownType(t))?;
+    if len > max {
         return Err(ProtoError::BadLength { ty: t, len });
     }
     Ok((t, len))

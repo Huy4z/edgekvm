@@ -5,7 +5,7 @@ mod sim_harness;
 
 use std::time::Duration;
 
-use control_harness::{SseClient, get_json_ok, next_daemon_event, post_json_ok, start_control};
+use control_harness::{SseClient, get_auth, get_json_ok, next_daemon_event, post_json_ok, start_control};
 use kvm_daemon::config::device_id_to_hex;
 use kvm_daemon::{DaemonEvent, DaemonSnapshot};
 use kvm_transport::InMemoryDiscoveryHub;
@@ -102,4 +102,32 @@ async fn sse_stream_pushes_initial_snapshot_and_live_events() {
     b_server.shutdown().await;
     a.shutdown().await;
     b.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sse_enforces_subscriber_limit_and_nosniff_header() {
+    let hub = InMemoryDiscoveryHub::new();
+    let node = SimNode::spawn(&hub, "ctrl-sse-cap", "SSE-Cap").await;
+    let server = start_control(&node).await;
+    let addr = server.local_addr();
+    let token = server.token().to_string();
+    let auth = format!("Bearer {token}");
+
+    let mut clients = Vec::new();
+    for _ in 0..16 {
+        let mut client = SseClient::connect(addr, "/api/events", &[("Authorization", auth.as_str())]).await;
+        let first = client.next_frame(Duration::from_secs(2)).await.expect("initial snapshot frame");
+        assert_eq!(first.event, "snapshot");
+        clients.push(client);
+    }
+
+    // 第 17 个并发 SSE 订阅者必须收到 503 too_many_sse_clients。
+    let overflow = get_auth(addr, &token, "/api/events").await;
+    assert_eq!(overflow.status, 503);
+    assert_eq!(overflow.json()["error"], "too_many_sse_clients");
+    assert_eq!(overflow.headers.get("x-content-type-options").map(String::as_str), Some("nosniff"));
+
+    drop(clients);
+    server.shutdown().await;
+    node.shutdown().await;
 }

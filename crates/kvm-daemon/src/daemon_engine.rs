@@ -21,7 +21,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::config::{DaemonConfig, DaemonStateFile};
-use crate::daemon_actions::DaemonRuntime;
+use crate::daemon_actions::{DaemonRuntime, PlatformBundle, lock_trust_read};
 use crate::daemon_clipboard::{ClipboardTaskEvent, LocalClipboardCache, spawn_receive_slow_link};
 use crate::daemon_events::{
     DiscoveryScanMessage, handle_capture_event, handle_clipboard_task_event, handle_discovery_report,
@@ -33,14 +33,6 @@ use crate::daemon_state::DaemonEvent;
 
 const CMD_QUEUE_CAPACITY: usize = 256;
 const EVENT_BUS_CAPACITY: usize = 256;
-
-/// 装配到后台引擎的四项正交平台能力。
-pub struct PlatformBundle<D, C, I, B> {
-    pub display: D,
-    pub capture: C,
-    pub injector: I,
-    pub clipboard: B,
-}
 
 /// 多设备信任设备群后台引擎入口。
 pub struct EdgeKvmDaemon;
@@ -132,6 +124,7 @@ impl EdgeKvmDaemon {
         let mut engine =
             PeerGroupEngine::with_layout_config(local_id, config.display_name.clone(), local_group, config.layout, now);
         apply_persisted_state(&mut engine, &state_file, &trust, local_id, now);
+        platform.clipboard.set_max_bytes(state_file.clipboard_max_bytes);
         pool.sync_trust_store(&trust)?;
 
         let (cmd_tx, cmd_rx) = mpsc::channel(CMD_QUEUE_CAPACITY);
@@ -204,15 +197,14 @@ fn apply_persisted_state(
     if let Some(saved_layout) = &state.layout {
         saved_layout.restore_into(engine.workspace_mut(), local_id);
     }
-    if let Ok(store) = trust.read() {
-        for peer in store.peers() {
-            engine.membership_mut().seed_member(WireMember {
-                device_id: peer.device_id,
-                display_name: peer.display_name.clone(),
-                revoked: peer.revoked,
-                last_addrs: peer.last_addrs.iter().map(ToString::to_string).collect(),
-            });
-        }
+    let store = lock_trust_read(trust);
+    for peer in store.peers() {
+        engine.membership_mut().seed_member(WireMember {
+            device_id: peer.device_id,
+            display_name: peer.display_name.clone(),
+            revoked: peer.revoked,
+            last_addrs: peer.last_addrs.iter().map(ToString::to_string).collect(),
+        });
     }
 }
 
@@ -315,6 +307,11 @@ where
                                 rt.emit(DaemonEvent::ClipboardSkipped { byte_len, max_bytes });
                             }
                             _ => {}
+                        }
+                    }
+                    Err(PlatformError::ClipboardTooLarge { byte_len, max_bytes }) => {
+                        if rt.engine.switches().can_sync_clipboard() {
+                            rt.emit(DaemonEvent::ClipboardSkipped { byte_len, max_bytes });
                         }
                     }
                     Err(PlatformError::Unsupported(reason)) => {

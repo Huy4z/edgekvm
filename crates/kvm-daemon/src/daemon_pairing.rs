@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow};
 use kvm_proto::DeviceId;
@@ -46,6 +46,7 @@ pub(crate) struct PairingManager {
     allow_discovery_and_pairing: Arc<AtomicBool>,
     trust: SharedTrustStore,
     event_tx: mpsc::UnboundedSender<PairingTaskEvent>,
+    next_session_id: Arc<AtomicU64>,
     pending: HashMap<u64, ActivePairing>,
 }
 
@@ -67,6 +68,7 @@ impl PairingManager {
             allow_discovery_and_pairing,
             trust,
             event_tx,
+            next_session_id: Arc::new(AtomicU64::new(1)),
             pending: HashMap::new(),
         }
     }
@@ -112,6 +114,7 @@ impl PairingManager {
         let config = self.config.clone();
         let trust = self.trust.clone();
         let event_tx = self.event_tx.clone();
+        let next_session_id = self.next_session_id.clone();
 
         tokio::spawn(async move {
             let addrs = match discovery.resolve_manual(&target, default_port).await {
@@ -122,19 +125,24 @@ impl PairingManager {
                 }
             };
             let reply_slot = Arc::new(std::sync::Mutex::new(Some(reply)));
-            let session_slot = Arc::new(std::sync::Mutex::new(0u64));
+            let session_slot = Arc::new(AtomicU64::new(0));
             let mut last_err = None;
 
             for addr in addrs {
-                let prompt = make_prompt(event_tx.clone(), Some(reply_slot.clone()), session_slot.clone());
+                let prompt = make_prompt(
+                    event_tx.clone(),
+                    Some(reply_slot.clone()),
+                    session_slot.clone(),
+                    next_session_id.clone(),
+                );
                 match pair_with_peer(addr, &identity, &info, &config, &trust, prompt).await {
                     Ok(outcome) => {
-                        let session_id = *session_slot.lock().unwrap();
+                        let session_id = session_slot.load(Ordering::SeqCst);
                         let _ = event_tx.send(PairingTaskEvent::Completed { session_id, outcome });
                         return;
                     }
                     Err(err) => {
-                        let session_id = *session_slot.lock().unwrap();
+                        let session_id = session_slot.load(Ordering::SeqCst);
                         if session_id != 0 {
                             let _ = event_tx.send(PairingTaskEvent::Failed { session_id, reason: err.to_string() });
                             return;
@@ -145,7 +153,7 @@ impl PairingManager {
             }
 
             let err_msg = last_err.map(|e| e.to_string()).unwrap_or_else(|| "no reachable address".to_string());
-            if let Some(reply) = reply_slot.lock().unwrap().take() {
+            if let Some(reply) = take_reply(&reply_slot) {
                 let _ = reply.send(Err(anyhow!("pairing handshake failed: {err_msg}")));
             }
         });
@@ -160,12 +168,13 @@ impl PairingManager {
         let config = self.config.clone();
         let trust = self.trust.clone();
         let event_tx = self.event_tx.clone();
+        let next_session_id = self.next_session_id.clone();
 
         tokio::spawn(async move {
-            let session_slot = Arc::new(std::sync::Mutex::new(0u64));
-            let prompt = make_prompt(event_tx.clone(), None, session_slot.clone());
+            let session_slot = Arc::new(AtomicU64::new(0));
+            let prompt = make_prompt(event_tx.clone(), None, session_slot.clone(), next_session_id);
             let result = pair_as_responder(conn, local_id, &guard, &allow, &info, &config, &trust, prompt).await;
-            let session_id = *session_slot.lock().unwrap();
+            let session_id = session_slot.load(Ordering::SeqCst);
             match result {
                 Ok(outcome) => {
                     let _ = event_tx.send(PairingTaskEvent::Completed { session_id, outcome });
@@ -180,9 +189,18 @@ impl PairingManager {
     }
 }
 
-fn summarize_pending(p: &PendingPairing) -> PairingSessionSummary {
+fn alloc_session_id(counter: &AtomicU64) -> u64 {
+    loop {
+        let id = counter.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+fn summarize_pending(session_id: u64, p: &PendingPairing) -> PairingSessionSummary {
     PairingSessionSummary {
-        session_id: p.session_id,
+        session_id,
         peer_device_id: p.peer_device_id,
         peer_device_id_hex: device_id_to_hex(&p.peer_device_id),
         peer_name: p.peer_name.clone(),
@@ -195,25 +213,32 @@ fn summarize_pending(p: &PendingPairing) -> PairingSessionSummary {
 
 type PairingReplySlot = Arc<std::sync::Mutex<Option<oneshot::Sender<Result<PairingSessionSummary>>>>>;
 
+fn take_reply(slot: &PairingReplySlot) -> Option<oneshot::Sender<Result<PairingSessionSummary>>> {
+    slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
+}
+
 fn make_prompt(
     event_tx: mpsc::UnboundedSender<PairingTaskEvent>,
     reply_slot: Option<PairingReplySlot>,
-    session_slot: Arc<std::sync::Mutex<u64>>,
+    session_slot: Arc<AtomicU64>,
+    next_session_id: Arc<AtomicU64>,
 ) -> PairingPrompt {
     Arc::new(move |pending: PendingPairing| {
         let event_tx = event_tx.clone();
         let reply_slot = reply_slot.clone();
         let session_slot = session_slot.clone();
+        let next_session_id = next_session_id.clone();
         Box::pin(async move {
-            *session_slot.lock().unwrap() = pending.session_id;
-            let summary = summarize_pending(&pending);
+            let session_id = alloc_session_id(&next_session_id);
+            session_slot.store(session_id, Ordering::SeqCst);
+            let summary = summarize_pending(session_id, &pending);
             let (decision_tx, decision_rx) = oneshot::channel();
             let (ready_tx, ready_rx) = oneshot::channel();
             let prompt_event =
                 PairingTaskEvent::PromptReady { summary: summary.clone(), decision_tx, ready_tx: Some(ready_tx) };
             if event_tx.send(prompt_event).is_err() {
                 if let Some(slot) = reply_slot
-                    && let Some(reply) = slot.lock().unwrap().take()
+                    && let Some(reply) = take_reply(&slot)
                 {
                     let _ = reply.send(Err(anyhow!("daemon closed during pairing")));
                 }
@@ -222,14 +247,14 @@ fn make_prompt(
             // 等待事件循环把会话登记进挂起列表后再返回摘要，避免调用方立刻确认时撞上竞态。
             if ready_rx.await.is_err() {
                 if let Some(slot) = reply_slot
-                    && let Some(reply) = slot.lock().unwrap().take()
+                    && let Some(reply) = take_reply(&slot)
                 {
                     let _ = reply.send(Err(anyhow!("daemon closed during pairing")));
                 }
                 return false;
             }
             if let Some(slot) = reply_slot
-                && let Some(reply) = slot.lock().unwrap().take()
+                && let Some(reply) = take_reply(&slot)
             {
                 let _ = reply.send(Ok(summary));
             }

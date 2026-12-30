@@ -138,3 +138,46 @@ async fn pending_peer_approval_can_be_confirmed_via_http_control_api() {
     b.shutdown().await;
     c.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_switches_and_routing_patches_are_atomic_and_validate_bounds() {
+    let hub = InMemoryDiscoveryHub::new();
+    let a = SimNode::spawn(&hub, "ctrl-atomic-a", "Atomic-A").await;
+    let server = start_control(&a).await;
+    let addr = server.local_addr();
+    let token = server.token().to_string();
+
+    // 并发切换两个互不相交的开关：原子补丁不得发生读改写丢失更新。
+    let (r1, r2) = tokio::join!(
+        post_json_ok(addr, &token, "/api/switches", r#"{"pause_local_sharing":true}"#),
+        post_json_ok(addr, &token, "/api/switches", r#"{"allow_clipboard_sync":false}"#),
+    );
+    assert!(r1["switches"].is_object() && r2["switches"].is_object());
+    let snap = post_json_ok(addr, &token, "/api/switches", "{}").await;
+    assert_eq!(snap["switches"]["pause_local_sharing"], true);
+    assert_eq!(snap["switches"]["allow_clipboard_sync"], false);
+
+    // 并发更新互不相交的路由字段：单次原子命令收敛全部字段。
+    let (u1, u2) = tokio::join!(
+        post_json_ok(addr, &token, "/api/routing", r#"{"focus_locked":true,"edge_buffer":true}"#),
+        post_json_ok(addr, &token, "/api/routing", r#"{"shortcut_move_cursor":true,"clipboard_max_bytes":8388608}"#),
+    );
+    assert!(u1["routing"].is_object() && u2["routing"].is_object());
+    let state = post_json_ok(addr, &token, "/api/routing", "{}").await;
+    assert_eq!(state["routing"]["focus_locked"], true);
+    assert_eq!(state["routing"]["edge_buffer"], true);
+    assert_eq!(state["routing"]["shortcut_move_cursor"], true);
+    assert_eq!(state["clipboard_max_bytes"], 8_388_608);
+
+    // 越界 clipboard_max_bytes（0 与 128 MiB）必须被服务端拒绝。
+    let too_small = post_auth(addr, &token, "/api/routing", r#"{"clipboard_max_bytes":0}"#).await;
+    assert_eq!(too_small.status, 400);
+    assert_eq!(too_small.json()["error"], "invalid_request");
+
+    let too_large = post_auth(addr, &token, "/api/routing", r#"{"clipboard_max_bytes":134217728}"#).await;
+    assert_eq!(too_large.status, 400);
+    assert_eq!(too_large.json()["error"], "invalid_request");
+
+    server.shutdown().await;
+    a.shutdown().await;
+}

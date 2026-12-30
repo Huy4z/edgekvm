@@ -258,54 +258,54 @@ async fn dispatch_command(
 ) -> Result<(), PlatformError> {
     match command {
         EisInjectCommand::PointerMotion { dx, dy } => {
-            if let Some(idx) = devices.iter().position(|d| d.pointer.is_some())
-                && ensure_emulating(&mut devices[idx], last_serial)
+            if let Some(device) = devices.iter_mut().find(|d| d.pointer.is_some())
+                && ensure_emulating(device, last_serial)
+                && let Some(pointer) = device.pointer.clone()
             {
-                let pointer = devices[idx].pointer.clone().expect("checked interface");
                 pointer.motion_relative(dx, dy);
-                frame_device(&devices[idx], last_serial);
+                frame_device(device, last_serial);
             }
         }
         EisInjectCommand::PointerAbsolute { x, y } => {
-            if let Some(idx) = devices.iter().position(|d| d.pointer_abs.is_some())
-                && ensure_emulating(&mut devices[idx], last_serial)
+            if let Some(device) = devices.iter_mut().find(|d| d.pointer_abs.is_some())
+                && ensure_emulating(device, last_serial)
+                && let Some(pointer) = device.pointer_abs.clone()
             {
-                let pointer = devices[idx].pointer_abs.clone().expect("checked interface");
                 pointer.motion_absolute(x, y);
-                frame_device(&devices[idx], last_serial);
+                frame_device(device, last_serial);
             }
         }
         EisInjectCommand::Button { button, pressed } => {
-            if let Some(idx) = devices.iter().position(|d| d.button.is_some())
-                && ensure_emulating(&mut devices[idx], last_serial)
+            if let Some(device) = devices.iter_mut().find(|d| d.button.is_some())
+                && ensure_emulating(device, last_serial)
+                && let Some(iface) = device.button.clone()
             {
-                let iface = devices[idx].button.clone().expect("checked interface");
                 let state = if pressed { ei::button::ButtonState::Press } else { ei::button::ButtonState::Released };
                 iface.button(button, state);
-                frame_device(&devices[idx], last_serial);
+                frame_device(device, last_serial);
             }
         }
         EisInjectCommand::Scroll { x, y, discrete_x, discrete_y } => {
-            if let Some(idx) = devices.iter().position(|d| d.scroll.is_some())
-                && ensure_emulating(&mut devices[idx], last_serial)
+            if let Some(device) = devices.iter_mut().find(|d| d.scroll.is_some())
+                && ensure_emulating(device, last_serial)
+                && let Some(scroll) = device.scroll.clone()
             {
-                let scroll = devices[idx].scroll.clone().expect("checked interface");
                 if discrete_x != 0 || discrete_y != 0 {
                     scroll.scroll_discrete(discrete_x, discrete_y);
                 } else {
                     scroll.scroll(x, y);
                 }
-                frame_device(&devices[idx], last_serial);
+                frame_device(device, last_serial);
             }
         }
         EisInjectCommand::Key { code, pressed } => {
-            if let Some(idx) = devices.iter().position(|d| d.keyboard.is_some())
-                && ensure_emulating(&mut devices[idx], last_serial)
+            if let Some(device) = devices.iter_mut().find(|d| d.keyboard.is_some())
+                && ensure_emulating(device, last_serial)
+                && let Some(keyboard) = device.keyboard.clone()
             {
-                let keyboard = devices[idx].keyboard.clone().expect("checked interface");
                 let state = if pressed { ei::keyboard::KeyState::Press } else { ei::keyboard::KeyState::Released };
                 keyboard.key(code, state);
-                frame_device(&devices[idx], last_serial);
+                frame_device(device, last_serial);
             }
         }
         EisInjectCommand::ReleaseAll { keys, buttons } => {
@@ -339,8 +339,8 @@ fn release_all_devices(devices: &mut [SenderDevice], last_serial: u32, keys: &[u
     for &code in keys {
         if let Some(idx) = devices.iter().position(|d| d.keyboard.is_some())
             && ensure_emulating(&mut devices[idx], last_serial)
+            && let Some(keyboard) = devices[idx].keyboard.clone()
         {
-            let keyboard = devices[idx].keyboard.clone().expect("checked interface");
             keyboard.key(code as u32, ei::keyboard::KeyState::Released);
             if !touched.contains(&idx) {
                 touched.push(idx);
@@ -350,8 +350,8 @@ fn release_all_devices(devices: &mut [SenderDevice], last_serial: u32, keys: &[u
     for &button in buttons {
         if let Some(idx) = devices.iter().position(|d| d.button.is_some())
             && ensure_emulating(&mut devices[idx], last_serial)
+            && let Some(iface) = devices[idx].button.clone()
         {
-            let iface = devices[idx].button.clone().expect("checked interface");
             iface.button(button as u32, ei::button::ButtonState::Released);
             if !touched.contains(&idx) {
                 touched.push(idx);

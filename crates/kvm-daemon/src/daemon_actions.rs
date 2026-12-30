@@ -21,7 +21,6 @@ use tracing::{debug, warn};
 
 use crate::config::{DaemonConfig, DaemonStateFile, SavedWorkspaceLayout};
 use crate::daemon_clipboard::{ClipboardTaskEvent, LocalClipboardCache, spawn_reject_clipboard, spawn_serve_clipboard};
-use crate::daemon_engine::PlatformBundle;
 use crate::daemon_handle::DaemonCommand;
 use crate::daemon_pairing::{PairingManager, parse_peer_addrs};
 use crate::daemon_state::{
@@ -30,6 +29,34 @@ use crate::daemon_state::{
 };
 
 const GRACEFUL_FLUSH_WAIT: Duration = Duration::from_millis(25);
+
+/// 装配到后台引擎的四项正交平台能力。
+pub struct PlatformBundle<D, C, I, B> {
+    pub display: D,
+    pub capture: C,
+    pub injector: I,
+    pub clipboard: B,
+}
+
+pub(crate) fn lock_trust_read(trust: &SharedTrustStore) -> std::sync::RwLockReadGuard<'_, kvm_transport::TrustStore> {
+    match trust.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            warn!("trust store read lock poisoned; recovering inner state");
+            poisoned.into_inner()
+        }
+    }
+}
+
+pub(crate) fn lock_trust_write(trust: &SharedTrustStore) -> std::sync::RwLockWriteGuard<'_, kvm_transport::TrustStore> {
+    match trust.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            warn!("trust store write lock poisoned; recovering inner state");
+            poisoned.into_inner()
+        }
+    }
+}
 
 pub(crate) struct DaemonRuntime<D, C, I, B> {
     pub(crate) config: DaemonConfig,
@@ -141,50 +168,44 @@ where
                 self.emit(DaemonEvent::StateChanged);
                 let _ = reply.send(Ok(()));
             }
-            DaemonCommand::SetSwitches { switches, reply } => {
-                self.pairing.set_allow_discovery_and_pairing(switches.allow_discovery_and_pairing);
-                let actions = self.engine.set_switches(switches, now);
+            DaemonCommand::PatchSwitches { patch, reply } => {
+                let next = patch.apply_to(self.engine.switches());
+                self.pairing.set_allow_discovery_and_pairing(next.allow_discovery_and_pairing);
+                let actions = self.engine.set_switches(next, now);
                 self.apply_actions(actions, now).await;
                 self.sync_edge_portals();
                 self.persist_state();
                 self.emit(DaemonEvent::StateChanged);
                 let _ = reply.send(Ok(()));
             }
-            DaemonCommand::SetFocusMode { mode, reply } => {
-                let actions = self.engine.set_focus_mode(mode, now);
-                self.apply_actions(actions, now).await;
-                self.persist_state();
-                self.emit(DaemonEvent::StateChanged);
-                let _ = reply.send(Ok(()));
-            }
-            DaemonCommand::SetFocusLocked { locked, reply } => {
-                self.engine.set_focus_locked(locked);
-                self.sync_edge_portals();
-                self.persist_state();
-                self.emit(DaemonEvent::StateChanged);
-                let _ = reply.send(Ok(()));
-            }
-            DaemonCommand::SetEdgeBuffer { enabled, reply } => {
-                self.engine.set_edge_buffer(enabled);
-                self.persist_state();
-                self.emit(DaemonEvent::StateChanged);
-                let _ = reply.send(Ok(()));
-            }
-            DaemonCommand::SetEdgeBufferThreshold { threshold, reply } => {
-                self.engine.set_edge_buffer_threshold(threshold);
-                self.persist_state();
-                self.emit(DaemonEvent::StateChanged);
-                let _ = reply.send(Ok(()));
-            }
-            DaemonCommand::SetShortcutMoveCursor { enabled, reply } => {
-                self.engine.set_shortcut_move_cursor(enabled);
-                self.persist_state();
-                self.emit(DaemonEvent::StateChanged);
-                let _ = reply.send(Ok(()));
-            }
-            DaemonCommand::SetClipboardMaxBytes { max_bytes, reply } => {
-                self.engine.set_clipboard_max_bytes(max_bytes);
-                self.pool.set_max_clipboard_bytes(max_bytes);
+            DaemonCommand::UpdateRouting { patch, reply } => {
+                let mut actions = Vec::new();
+                if let Some(mode) = patch.focus_mode {
+                    actions.extend(self.engine.set_focus_mode(mode, now));
+                }
+                if let Some(locked) = patch.focus_locked {
+                    self.engine.set_focus_locked(locked);
+                }
+                if let Some(enabled) = patch.edge_buffer {
+                    self.engine.set_edge_buffer(enabled);
+                }
+                if let Some(threshold) = patch.edge_buffer_threshold {
+                    self.engine.set_edge_buffer_threshold(threshold);
+                }
+                if let Some(enabled) = patch.shortcut_move_cursor {
+                    self.engine.set_shortcut_move_cursor(enabled);
+                }
+                if let Some(max_bytes) = patch.clipboard_max_bytes {
+                    self.engine.set_clipboard_max_bytes(max_bytes);
+                    self.pool.set_max_clipboard_bytes(max_bytes);
+                    self.platform.clipboard.set_max_bytes(max_bytes);
+                }
+                if !actions.is_empty() {
+                    self.apply_actions(actions, now).await;
+                }
+                if patch.focus_locked.is_some() {
+                    self.sync_edge_portals();
+                }
                 self.persist_state();
                 self.emit(DaemonEvent::StateChanged);
                 let _ = reply.send(Ok(()));
@@ -310,9 +331,8 @@ where
                 | PeerDisconnectReason::SelfLeft
                 | PeerDisconnectReason::Untrusted
                 | PeerDisconnectReason::PendingApproval => {
-                    if reason == PeerDisconnectReason::Revoked
-                        && let Ok(mut store) = self.trust.write()
-                    {
+                    if reason == PeerDisconnectReason::Revoked {
+                        let mut store = lock_trust_write(&self.trust);
                         let _ = store.revoke(peer);
                     }
                     self.pool.revoke_peer(peer);
@@ -341,13 +361,18 @@ where
     /// 把 `PeerGroupEngine::membership` 同步到 `TrustStore` 与 `PeerPool`（包含新增信任、地址更新与撤销墓碑）。
     pub(crate) fn sync_membership_to_transport(&mut self) {
         if self.engine.membership().is_revoked(&self.local_id) {
-            let all_known: Vec<DeviceId> =
-                self.trust.read().map(|s| s.peers().map(|p| p.device_id).collect()).unwrap_or_default();
+            let all_known: Vec<DeviceId> = {
+                let mut store = lock_trust_write(&self.trust);
+                let ids: Vec<DeviceId> = store.peers().map(|p| p.device_id).collect();
+                for &peer in &ids {
+                    if store.is_trusted(peer) {
+                        let _ = store.revoke(peer);
+                    }
+                }
+                ids
+            };
             for peer in all_known {
                 self.pool.revoke_peer(peer);
-                if let Ok(mut store) = self.trust.write() {
-                    let _ = store.revoke(peer);
-                }
             }
             for peer in self.pool.connected_peers() {
                 self.pool.revoke_peer(peer.device_id);
@@ -355,39 +380,59 @@ where
             return;
         }
 
-        for member in self.engine.membership().members() {
-            if member.device_id == self.local_id {
-                continue;
-            }
-            if member.revoked {
-                if let Ok(mut store) = self.trust.write()
-                    && store.is_trusted(member.device_id)
-                {
-                    let _ = store.revoke(member.device_id);
+        let mut pool_revokes: Vec<DeviceId> = Vec::new();
+        let mut pool_upserts: Vec<(DeviceId, Vec<SocketAddr>)> = Vec::new();
+        {
+            let mut store = lock_trust_write(&self.trust);
+            for member in self.engine.membership().members() {
+                if member.device_id == self.local_id {
+                    continue;
                 }
-                self.pool.revoke_peer(member.device_id);
-                continue;
-            }
+                if member.revoked {
+                    if store.is_trusted(member.device_id) {
+                        let _ = store.revoke(member.device_id);
+                    }
+                    pool_revokes.push(member.device_id);
+                    continue;
+                }
 
-            let mut addrs: Vec<SocketAddr> = parse_peer_addrs(&member.last_addrs);
-            if let Ok(mut store) = self.trust.write() {
-                if let Some(existing) = store.peer(member.device_id) {
-                    for addr in &existing.last_addrs {
+                let mut addrs: Vec<SocketAddr> = parse_peer_addrs(&member.last_addrs);
+                let existing = store.peer(member.device_id).cloned();
+                if let Some(ref record) = existing {
+                    for addr in &record.last_addrs {
                         if !addrs.contains(addr) {
                             addrs.push(*addr);
                         }
                     }
                 }
-                let _ = store.clear_revocation_on_re_pair(member.device_id);
-                let _ = store.upsert_trusted(TrustedPeer {
-                    device_id: member.device_id,
-                    display_name: member.display_name.clone(),
-                    last_addrs: addrs.clone(),
-                    paired_at_unix: unix_now_secs(),
-                    revoked: false,
+                let unchanged = existing.as_ref().is_some_and(|record| {
+                    !record.revoked && record.display_name == member.display_name && record.last_addrs == addrs
                 });
+                if !unchanged {
+                    let was_revoked = existing.as_ref().is_some_and(|record| record.revoked);
+                    if was_revoked {
+                        let _ = store.clear_revocation_on_re_pair(member.device_id);
+                    }
+                    let paired_at_unix = existing
+                        .as_ref()
+                        .filter(|record| !record.revoked)
+                        .map_or_else(unix_now_secs, |record| record.paired_at_unix);
+                    let _ = store.upsert_trusted(TrustedPeer {
+                        device_id: member.device_id,
+                        display_name: member.display_name.clone(),
+                        last_addrs: addrs.clone(),
+                        paired_at_unix,
+                        revoked: false,
+                    });
+                }
+                pool_upserts.push((member.device_id, addrs));
             }
-            self.pool.upsert_trusted_peer(member.device_id, addrs);
+        }
+        for peer in pool_revokes {
+            self.pool.revoke_peer(peer);
+        }
+        for (peer, addrs) in pool_upserts {
+            self.pool.upsert_trusted_peer(peer, addrs);
         }
     }
 

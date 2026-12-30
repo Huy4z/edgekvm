@@ -113,10 +113,10 @@ pub fn anti_bounce_release_with_offset(
     let mut rx = round_clamp(cursor_x, min_x, max_x);
     let mut ry = round_clamp(cursor_y, min_y, max_y);
     match side {
-        EdgeSide::Left => rx = min_x,
-        EdgeSide::Right => rx = max_x,
-        EdgeSide::Top => ry = min_y,
-        EdgeSide::Bottom => ry = max_y,
+        EdgeSide::Left => rx = rx.max(min_x),
+        EdgeSide::Right => rx = rx.min(max_x),
+        EdgeSide::Top => ry = ry.max(min_y),
+        EdgeSide::Bottom => ry = ry.min(max_y),
     }
     (rx, ry)
 }

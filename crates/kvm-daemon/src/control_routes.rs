@@ -4,13 +4,10 @@ use serde::de::DeserializeOwned;
 
 use crate::config::device_id_from_hex;
 use crate::control_api::{
-    ApprovePeerRequest, DeviceIdRequest, DiscoveryScanResponse, DragDeviceRequest, ErrorBody, PairingRespondRequest,
-    PairingStartRequest, RoutingUpdateRequest, SwitchesUpdateRequest,
+    ApprovePeerRequest, DeviceIdRequest, DiscoveryScanResponse, DragDeviceRequest, ErrorBody, MAX_CLIPBOARD_MAX_BYTES,
+    MIN_CLIPBOARD_MAX_BYTES, PairingRespondRequest, PairingStartRequest, RoutingUpdateRequest, SwitchesUpdateRequest,
 };
 use crate::daemon_handle::DaemonHandle;
-
-/// 防火墙自检提示（仅专用网络，并指向 `edgekvm firewall --print` 放行模板）。
-pub use crate::firewall::FIREWALL_GUIDANCE as FIREWALL_SELF_CHECK_HINT;
 
 /// 路由分发结果：普通 JSON 响应或切换到 SSE 长连接。
 pub enum DispatchResult {
@@ -126,12 +123,7 @@ impl ControlRouter {
                     Ok(req) => req,
                     Err(resp) => return resp,
                 };
-                let snapshot = match self.handle.snapshot().await {
-                    Ok(snapshot) => snapshot,
-                    Err(err) => return DispatchResult::error(500, "daemon_error", err.to_string()),
-                };
-                let next = req.apply_to(snapshot.switches);
-                let result = self.handle.set_switches(next).await;
+                let result = self.handle.patch_switches(req).await;
                 self.finish_mutation(result).await
             }
             ("POST", "/api/routing") => {
@@ -139,35 +131,18 @@ impl ControlRouter {
                     Ok(req) => req,
                     Err(resp) => return resp,
                 };
-                let mut result = Ok(());
-                if let Some(mode) = req.focus_mode {
-                    result = self.handle.set_focus_mode(mode).await;
-                }
-                if result.is_ok()
-                    && let Some(locked) = req.focus_locked
+                if let Some(max_bytes) = req.clipboard_max_bytes
+                    && !(MIN_CLIPBOARD_MAX_BYTES..=MAX_CLIPBOARD_MAX_BYTES).contains(&max_bytes)
                 {
-                    result = self.handle.set_focus_locked(locked).await;
+                    return DispatchResult::error(
+                        400,
+                        "invalid_request",
+                        format!(
+                            "clipboard_max_bytes must be within {MIN_CLIPBOARD_MAX_BYTES}..={MAX_CLIPBOARD_MAX_BYTES}"
+                        ),
+                    );
                 }
-                if result.is_ok()
-                    && let Some(enabled) = req.edge_buffer
-                {
-                    result = self.handle.set_edge_buffer(enabled).await;
-                }
-                if result.is_ok()
-                    && let Some(threshold) = req.edge_buffer_threshold
-                {
-                    result = self.handle.set_edge_buffer_threshold(threshold).await;
-                }
-                if result.is_ok()
-                    && let Some(enabled) = req.shortcut_move_cursor
-                {
-                    result = self.handle.set_shortcut_move_cursor(enabled).await;
-                }
-                if result.is_ok()
-                    && let Some(max_bytes) = req.clipboard_max_bytes
-                {
-                    result = self.handle.set_clipboard_max_bytes(max_bytes).await;
-                }
+                let result = self.handle.update_routing(req).await;
                 self.finish_mutation(result).await
             }
             ("POST", "/api/focus/switch") => {

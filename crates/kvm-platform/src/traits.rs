@@ -145,6 +145,9 @@ pub trait TextClipboard: Send {
 
     /// 等待下一次外部（非本机写入）剪贴板变化。
     fn next_change(&mut self) -> impl Future<Output = Result<ClipboardChange, PlatformError>> + Send;
+
+    /// 运行时同步文本剪贴板字节上限（供后台引擎在启动加载配置或用户调整上限时调用）。
+    fn set_max_bytes(&mut self, _max_bytes: usize) {}
 }
 
 #[cfg(test)]

@@ -10,10 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kvm_proto::{ALPN_BUSINESS, ALPN_PAIRING, ChannelRole, DeviceId};
-use rustls::pki_types::ServerName;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, ToSocketAddrs};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::timeout_at;
 use tokio_rustls::client::TlsStream;
@@ -31,6 +30,7 @@ use crate::{Fingerprint, Identity, TransportError};
 /// It lets the dialing side observe certificate acceptance by the listening side
 /// instead of racing TLS 1.3's post-handshake alert delivery.
 const ROLE_ACK: u8 = 0xA5;
+const MAX_CONCURRENT_HANDSHAKES: usize = 64;
 
 /// Single-port listener dispatching pairing and business channels.
 pub struct PeerListener {
@@ -164,13 +164,20 @@ impl ConcurrentListener {
         let addr = listener.local_addr().unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
         let listener = Arc::new(listener);
         let (tx, rx) = mpsc::unbounded_channel();
+        let handshake_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
         let accept_task = tokio::spawn(async move {
             loop {
                 match listener.accept_tcp().await {
                     Ok((tcp, peer_addr)) => {
+                        let Ok(permit) = handshake_limit.clone().try_acquire_owned() else {
+                            debug!(%peer_addr, "dropping inbound connection: concurrent TLS handshake limit reached");
+                            drop(tcp);
+                            continue;
+                        };
                         let listener = listener.clone();
                         let tx = tx.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let result = listener.handshake(tcp, peer_addr).await;
                             let _ = tx.send(result);
                         });
@@ -266,7 +273,7 @@ async fn dial_business(
     tcp.set_nodelay(true)?;
     let config = business_dialer_config(&context.identity, context.trusted.clone())?;
     let connector = TlsConnector::from(config);
-    let name = ServerName::try_from("edgekvm").expect("static name");
+    let name = crate::tls::placeholder_server_name()?;
     let mut stream = timeout_at(deadline, connector.connect(name, tcp))
         .await
         .map_err(|_| TransportError::Timeout)?

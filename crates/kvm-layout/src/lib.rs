@@ -3,6 +3,8 @@
 //! 这一层只处理逻辑视觉矩形、设备内多屏刚体、共享边计算、拖拽防重叠、
 //! 跨边换算与拔插记忆；不读系统接口、不碰网络，也不启动后台任务。
 
+#![forbid(unsafe_code)]
+
 pub mod config;
 pub mod crossing;
 pub mod display_group;

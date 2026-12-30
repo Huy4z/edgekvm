@@ -1,4 +1,5 @@
 //! 确定性内存发现替身测试：多网卡过滤、防火墙自检、关闭发现开关与可信寻回。
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod support;
 

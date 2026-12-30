@@ -69,6 +69,7 @@ fn pairing_frames_report_incomplete_for_every_truncation() {
 
 #[test]
 fn pairing_codec_rejects_unknown_oversize_and_malformed_frames() {
+    assert_eq!(pairing::decode_header([0x7F, 0, 0xFF, 0xFF]), Err(ProtoError::UnknownType(0x7F)));
     assert_eq!(pairing::decode(&[0x7F, 0, 0, 0]), Err(ProtoError::UnknownType(0x7F)));
     assert!(matches!(pairing::decode_header([0x42, 0, 0, 2]), Err(ProtoError::BadLength { ty: 0x42, len: 2 })));
     assert!(matches!(pairing::decode(&[0x42, 0, 0, 1, 2]), Err(ProtoError::InvalidValue(0x42))));

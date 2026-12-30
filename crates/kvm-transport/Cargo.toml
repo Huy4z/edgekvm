@@ -3,6 +3,13 @@ name = "kvm-transport"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+
+[features]
+test-utils = []
+
+[lints]
+workspace = true
 
 [dependencies]
 kvm-proto.workspace = true
@@ -19,3 +26,4 @@ if-addrs = "0.16"
 
 [dev-dependencies]
 kvm-event.workspace = true
+kvm-transport = { path = ".", features = ["test-utils"] }

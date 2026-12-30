@@ -79,7 +79,7 @@ impl DiscoveryPacket {
         if flags & !1 != 0 {
             return Err(bad("unknown flags"));
         }
-        let request_id = u64::from_be_bytes(buf[8..16].try_into().expect("fixed slice"));
+        let request_id = u64::from_be_bytes([buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15]]);
         let mut device_id = [0u8; 32];
         device_id.copy_from_slice(&buf[16..48]);
         let tcp_port = u16::from_be_bytes([buf[48], buf[49]]);

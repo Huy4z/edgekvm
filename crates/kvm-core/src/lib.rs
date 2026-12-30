@@ -3,6 +3,8 @@
 //! 覆盖多设备抢占、按来源隔离的防卡键守卫、全局排布同步、成员撤销墓碑与
 //! 文本剪贴板按需拉取状态，全部逻辑可脱离真实键鼠与网络直接单测。
 
+#![forbid(unsafe_code)]
+
 pub mod actions;
 pub mod clipboard;
 pub mod engine;

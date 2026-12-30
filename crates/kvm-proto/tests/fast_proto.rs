@@ -130,7 +130,8 @@ fn oversize_and_malformed_fast_frames_are_rejected() {
     assert!(matches!(decode_header([0x13, 0, 0xFF, 0xFF]), Err(ProtoError::BadLength { ty: 0x13, .. })));
     // LayoutRequest 的负载必须为空。
     assert!(matches!(decode(&[0x2A, 0, 0, 1, 0]), Err(ProtoError::BadLength { ty: 0x2A, len: 1 })));
-    // 未知类型。
+    // 未知类型在帧头阶段即被拒绝（即使声明了 65 KiB 负载也不预分配）。
+    assert_eq!(decode_header([0x7F, 0, 0xFF, 0xFF]), Err(ProtoError::UnknownType(0x7F)));
     assert_eq!(decode(&[0x7F, 0, 0, 0]), Err(ProtoError::UnknownType(0x7F)));
 
     // 非法枚举值（ControlRevoked.channel）。

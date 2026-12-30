@@ -1,5 +1,6 @@
 //! `edgekvm` 命令行子命令实现：身份、环境自检、后台引擎、自启、防火墙、卸载与基准测试。
 
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -162,11 +163,17 @@ fn spawn_shutdown_signal() -> watch::Receiver<bool> {
         let ctrl_c = tokio::signal::ctrl_c();
         #[cfg(unix)]
         {
-            let mut term =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("register SIGTERM");
-            tokio::select! {
-                _ = ctrl_c => {}
-                _ = term.recv() => {}
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut term) => {
+                    tokio::select! {
+                        _ = ctrl_c => {}
+                        _ = term.recv() => {}
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to register SIGTERM handler; falling back to Ctrl+C");
+                    let _ = ctrl_c.await;
+                }
             }
         }
         #[cfg(not(unix))]
@@ -197,7 +204,11 @@ pub async fn cmd_run(
     #[cfg(target_os = "linux")]
     let platform = {
         let id = Identity::load_or_generate(config_dir)?;
-        let config = kvm_platform::wayland::auto::LinuxPlatformConfig::new(id.fingerprint.device_id(), config_dir);
+        let initial_clipboard_max = kvm_daemon::DaemonStateFile::load_or_default(&cfg.state_path(), &cfg.display_name)
+            .map(|state| state.clipboard_max_bytes)
+            .unwrap_or(cfg.clipboard_max_bytes);
+        let config = kvm_platform::wayland::auto::LinuxPlatformConfig::new(id.fingerprint.device_id(), config_dir)
+            .with_max_clipboard_bytes(initial_clipboard_max);
         let platform = kvm_platform::wayland::auto::open_linux_platform(config).await.map_err(|err| {
             anyhow::anyhow!("failed to open Linux platform backend (Wayland portal or evdev fallback): {err}")
         })?;
@@ -247,12 +258,10 @@ pub async fn cmd_run(
     };
     let mut shutdown = spawn_shutdown_signal();
     let control_url = control.control_url();
-    info!(
-        listen_addr = %handle.listen_addr(),
-        control_listen = %control.local_addr(),
-        control_url = %control_url,
-        "EdgeKVM daemon running; local control UI ready; press Ctrl+C to stop"
-    );
+    let mut stderr = std::io::stderr();
+    let is_tty = stderr.is_terminal();
+    let tty_out = is_tty.then_some(&mut stderr as &mut dyn std::io::Write);
+    kvm_daemon::report_control_server_ready(handle.listen_addr(), control.local_addr(), &control_url, tty_out);
     if open_ui {
         kvm_daemon::browser::open_control_url(&control_url);
     }
@@ -309,7 +318,7 @@ pub async fn cmd_bench(count: usize) -> Result<()> {
     println!("  P50 : {:>6} us ({:.3} ms)", pct(50), pct(50) as f64 / 1000.0);
     println!("  P95 : {:>6} us ({:.3} ms)", pct(95), pct(95) as f64 / 1000.0);
     println!("  P99 : {:>6} us ({:.3} ms)", pct(99), pct(99) as f64 / 1000.0);
-    println!("  max : {:>6} us", *rtts_us.last().unwrap());
+    println!("  max : {:>6} us", rtts_us.last().copied().unwrap_or(0));
     println!("  avg : {:>6.1} us", avg);
     Ok(())
 }

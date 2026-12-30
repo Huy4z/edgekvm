@@ -128,6 +128,11 @@ fn anti_bounce_release_offsets_inward_for_all_four_edges() {
     let (rx, ry) = anti_bounce_release_with_offset(&scr, EdgeSide::Bottom, 500.0, 1130.0, 5);
     assert_eq!((rx, ry), (500, 50 + 1080 - 5));
     assert_eq!(anti_bounce_release_with_offset(&scr, EdgeSide::Left, 100.0, 500.0, 1).0, 101);
+
+    // 屏内中心坐标（如逃生热键/会话重置归还中心）必须原样保留，不得弹回 2px 边缘。
+    for side in [EdgeSide::Left, EdgeSide::Right, EdgeSide::Top, EdgeSide::Bottom] {
+        assert_eq!(anti_bounce_release(&scr, side, 1060.0, 590.0), (1060, 590));
+    }
 }
 
 #[test]

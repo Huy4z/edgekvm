@@ -5,7 +5,6 @@ import {
   FONT_MONO,
   FONT_SANS,
   clamp,
-  computeInternalSeams,
   computeSharedEdges,
   drawBadge,
   drawDeviceInternalSeams,

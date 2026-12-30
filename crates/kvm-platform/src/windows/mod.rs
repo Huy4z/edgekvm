@@ -9,6 +9,7 @@
 //! 此时 `SendInput` 返回 0，注入层只做有界重试并返回 [`crate::PlatformError::PermissionDenied`]，
 //! 附带 [`injector_logic::UIPI_PERMISSION_HINT`] 提示，绝不无限重试。
 
+pub mod capture_logic;
 pub mod clipboard_logic;
 pub mod geometry;
 pub mod injector_logic;
@@ -20,14 +21,19 @@ pub use injector_logic::UIPI_PERMISSION_HINT;
 pub const EDGEKVM_MAGIC: usize = 0x4544_4745_4B56_4D00;
 
 #[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
 mod capture_hooks;
 #[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
 mod capture_win32;
 #[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
 mod clipboard_win32;
 #[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
 mod display_win32;
 #[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
 mod injector_win32;
 
 #[cfg(target_os = "windows")]

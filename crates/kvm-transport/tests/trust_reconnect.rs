@@ -1,4 +1,5 @@
 //! 信任名单墓碑与换地址寻回测试：移除后必须重新配对，旧地址失效后经发现重连并刷新缓存。
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod support;
 

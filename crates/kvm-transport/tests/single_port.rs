@@ -108,3 +108,63 @@ async fn single_port_dispatches_pairing_and_business_roles_without_mixing() {
     assert_eq!(from, a_id);
     assert_eq!(got, frame);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_listener_caps_inflight_handshakes_and_recovers() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpStream;
+
+    let server_id = Arc::new(Identity::generate().unwrap());
+    let client_id = Arc::new(Identity::generate().unwrap());
+    let server_dev = server_id.fingerprint.device_id();
+    let client_dev = client_id.fingerprint.device_id();
+
+    let server_ctx = TransportContext {
+        identity: server_id,
+        trusted: TrustedSet::from_device_ids([client_dev]),
+        handshake_timeout: Duration::from_secs(5),
+    };
+    let listener = TcpTlsBackend::new().bind("127.0.0.1:0".parse().unwrap(), server_ctx).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    // 占满全部 64 个并发 TLS 握手槽位（只建 TCP 不发 ClientHello）。
+    let mut stalled = Vec::with_capacity(64);
+    for _ in 0..64 {
+        stalled.push(TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 第 65 条连接必须被立即拒绝关闭（短超时内收到 EOF），而不是无限派生第 65 个握手任务。
+    let mut overflow = TcpStream::connect(addr).await.unwrap();
+    let mut probe = [0u8; 16];
+    let read_res = timeout(Duration::from_millis(400), overflow.read(&mut probe)).await;
+    assert!(
+        matches!(read_res, Ok(Ok(0) | Err(_))),
+        "65th concurrent handshake connection must be closed promptly when cap is full, got: {read_res:?}"
+    );
+
+    // 释放一条挂起连接后，空出的握手槽位必须允许合法 mTLS 拨号立即完成。
+    drop(stalled.pop());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let client_ctx = TransportContext {
+        identity: client_id,
+        trusted: TrustedSet::from_device_ids([server_dev]),
+        handshake_timeout: Duration::from_secs(2),
+    };
+    let accept_task = tokio::spawn(async move {
+        loop {
+            if let Ok(accepted) = listener.accept().await {
+                return accepted;
+            }
+        }
+    });
+    let _stream = timeout(Duration::from_secs(2), TcpTlsBackend::new().dial_fast(addr, server_dev, client_ctx))
+        .await
+        .expect("dial after slot release should not time out")
+        .expect("legitimate mTLS dial must succeed once a handshake slot frees");
+    let accepted = timeout(Duration::from_secs(2), accept_task).await.unwrap().unwrap();
+    assert!(matches!(accepted, kvm_transport::AcceptedTransport::Fast { peer_id, .. } if peer_id == client_dev));
+
+    drop(stalled);
+}

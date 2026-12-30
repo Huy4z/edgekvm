@@ -1,4 +1,5 @@
 //! 内嵌控制界面静态资源与视觉/文案静态审计测试（经真实回环 HTTP 边界读取）。
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod control_harness;
 mod sim_harness;
@@ -36,6 +37,17 @@ fn assert_security_headers(resp: &HttpResponse, path: &str) {
     );
     let csp = resp.headers.get("content-security-policy").map(String::as_str).unwrap_or_default();
     assert!(csp.contains("default-src 'self'"), "{path} CSP must be strict self-only, got {csp:?}");
+    assert!(csp.contains("frame-ancestors 'none'"), "{path} CSP must forbid framing, got {csp:?}");
+    assert_eq!(
+        resp.headers.get("x-frame-options").map(String::as_str),
+        Some("DENY"),
+        "{path} must set X-Frame-Options: DENY"
+    );
+    assert_eq!(
+        resp.headers.get("referrer-policy").map(String::as_str),
+        Some("no-referrer"),
+        "{path} must set Referrer-Policy: no-referrer"
+    );
 }
 
 fn assert_asset_line_limit(path: &str, body: &str) {
@@ -338,4 +350,118 @@ fn browser_launch_spec_covers_linux_and_windows() {
     let (win_prog, win_args) = kvm_daemon::browser::browser_launch_spec("windows", url);
     assert_eq!(win_prog, "cmd");
     assert_eq!(win_args, vec!["/C".to_string(), "start".to_string(), String::new(), url.to_string()]);
+}
+
+#[test]
+fn embedded_control_ui_disk_assets_dom_ids_and_xss_sinks_are_enforced() {
+    let assets = kvm_daemon::ControlUiAssets::default();
+    let ui_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui");
+    for entry in std::fs::read_dir(&ui_dir).expect("read ui/ directory") {
+        let entry = entry.expect("ui/ dir entry");
+        if !entry.file_type().expect("file type").is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let route = format!("/{name}");
+        assert!(
+            assets.asset_for_path(&route).is_some(),
+            "disk asset ui/{name} is missing from ControlUiAssets::asset_for_path"
+        );
+    }
+
+    // 校验 ui/state.js 中 DOM_IDS 列出的每个元素 ID 均存在于 ui/index.html。
+    let state_js = &assets.state_js;
+    let start = state_js.find("const DOM_IDS = [").expect("DOM_IDS array in state.js");
+    let rest = &state_js[start..];
+    let end = rest.find("];").expect("closing ]; for DOM_IDS");
+    let block = &rest[..end];
+    let mut count = 0usize;
+    let mut cursor = 0usize;
+    while let Some(open) = block[cursor..].find('\'') {
+        let after = cursor + open + 1;
+        let Some(close) = block[after..].find('\'') else { break };
+        let id = &block[after..after + close];
+        assert!(assets.index_html.contains(&format!("id=\"{id}\"")), "DOM_IDS entry {id:?} missing from ui/index.html");
+        count += 1;
+        cursor = after + close + 1;
+    }
+    assert!(count >= 40, "expected to verify DOM_IDS entries, found only {count}");
+
+    // 禁止任何危险 DOM/脚本注入点。
+    let banned_sinks = ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"];
+    for (route, body) in [
+        ("/app.js", &assets.app_js),
+        ("/state.js", &assets.state_js),
+        ("/panels.js", &assets.panels_js),
+        ("/modals.js", &assets.modals_js),
+        ("/actions.js", &assets.actions_js),
+        ("/canvas.js", &assets.canvas_js),
+        ("/canvas_geom.js", &assets.canvas_geom_js),
+        ("/api.js", &assets.api_js),
+    ] {
+        for sink in banned_sinks {
+            assert!(!body.contains(sink), "forbidden XSS/script sink {sink:?} found in {route}");
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+    type Writer = LogCapture;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+#[test]
+fn control_startup_reporting_never_logs_plaintext_token_and_ui_copy_matches() {
+    let assets = kvm_daemon::ControlUiAssets::default();
+    let (_, html) = assets.asset_for_path("/").expect("index asset");
+    let (_, app_js) = assets.asset_for_path("/app.js").expect("app.js asset");
+    assert!(
+        !html.contains("启动日志"),
+        "index.html must not instruct users to read plaintext control tokens from startup logs"
+    );
+    assert!(
+        !app_js.contains("启动日志"),
+        "app.js must not instruct users to read plaintext control tokens from startup logs"
+    );
+
+    let secret_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let listen_addr: std::net::SocketAddr = "0.0.0.0:24800".parse().unwrap();
+    let control_listen: std::net::SocketAddr = "127.0.0.1:24801".parse().unwrap();
+    let control_url = kvm_daemon::format_control_url(control_listen, secret_token);
+
+    let capture = LogCapture::default();
+    let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(capture.clone()).finish();
+    let mut tty_buf = Vec::new();
+    tracing::subscriber::with_default(subscriber, || {
+        kvm_daemon::report_control_server_ready(listen_addr, control_listen, &control_url, None);
+        kvm_daemon::report_control_server_ready(listen_addr, control_listen, &control_url, Some(&mut tty_buf));
+    });
+
+    let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("127.0.0.1:24801"), "structured logs must include control_listen, got: {logs}");
+    assert!(!logs.contains(secret_token), "structured logs must NEVER contain plaintext token, got: {logs}");
+    assert!(!logs.contains("#token="), "structured logs must NEVER contain #token=, got: {logs}");
+
+    let tty_output = String::from_utf8(tty_buf).unwrap();
+    assert!(
+        tty_output.contains(&control_url),
+        "interactive TTY output should display the control URL for the local operator, got: {tty_output:?}"
+    );
 }

@@ -8,6 +8,8 @@
 //! 解码器对任意输入都只返回错误，不允许 panic。快通道保留旧帧的 4 字节帧头
 //! `[类型 u8][标志 u8][负载长度 u16]` 与定长编码，因此 `MouseMotion` 仍是 20 字节。
 
+#![forbid(unsafe_code)]
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 

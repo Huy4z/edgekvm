@@ -3,13 +3,17 @@
 
 mod sim_harness;
 
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use kvm_core::FocusMode;
+use kvm_daemon::TRUST_STORE_FILE;
 use kvm_event::InputEvent;
 use kvm_event::keycode::{BTN_LEFT, KEY_A, KEY_LEFTCTRL, KEY_LEFTSHIFT};
 use kvm_platform::GrabMask;
-use kvm_transport::InMemoryDiscoveryHub;
+use kvm_proto::OsKind;
+use kvm_transport::{DiscoveryConfig, DiscoveryInterface, InMemoryDiscoveryHub, TrustStore};
 use sim_harness::{SimNode, arrange_horizontal_line, pair_nodes, wait_group_converged, wait_until};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -246,4 +250,48 @@ async fn ip_change_reconnect_recovery_via_discovery_hub() {
 
     a.shutdown().await;
     b_restarted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unauthenticated_udp_discovery_does_not_overwrite_trust_store() {
+    let hub = InMemoryDiscoveryHub::new();
+    let a = SimNode::spawn(&hub, "sc3-spoof-a", "Laptop-A").await;
+    let b = SimNode::spawn(&hub, "sc3-spoof-b", "Desktop-B").await;
+    let b_id = b.id();
+    let b_real_addr = b.addr();
+
+    pair_nodes(&a, &b).await;
+    wait_group_converged(&[&a, &b]).await;
+
+    // B 离线后，在局域网发现通道中伪造一个同 DeviceId 但指向假端口的未鉴权 UDP 节点。
+    b.shutdown().await;
+    wait_until("A sees B offline", Duration::from_secs(3), || async {
+        a.handle.snapshot().await.map(|s| s.peers.iter().any(|p| p.device_id == b_id && !p.online)).unwrap_or(false)
+    })
+    .await;
+
+    let bogus_port = 59_999u16;
+    let bogus_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), bogus_port);
+    let spoof_trust =
+        Arc::new(RwLock::new(TrustStore::open(a.config_dir.join("spoof_empty_trust.json")).expect("open spoof store")));
+    let spoof_cfg = DiscoveryConfig::new(b_id, "Spoofed-B".to_string(), OsKind::Linux, bogus_port, spoof_trust);
+    let nic = DiscoveryInterface::ipv4("eth0", Ipv4Addr::new(192, 168, 10, 10), Ipv4Addr::new(255, 255, 255, 0));
+    let spoof = hub.register(spoof_cfg, vec![nic]);
+    spoof.set_addr(bogus_addr);
+
+    // 等待数轮后台发现重连扫描触发 handle_discovery_report。
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // ADR-0001：未通过 mTLS 32 字节指纹验证的 UDP 候选地址绝不能被写入 TrustStore 持久化缓存。
+    let store = TrustStore::open(a.config_dir.join(TRUST_STORE_FILE)).expect("open A trust store");
+    let record = store.peer(b_id).expect("B record in A trust store");
+    assert!(
+        !record.last_addrs.contains(&bogus_addr),
+        "unauthenticated UDP candidate {bogus_addr} poisoned TrustStore: {:?}",
+        record.last_addrs
+    );
+    assert_eq!(record.last_addrs.first().copied(), Some(b_real_addr));
+
+    drop(spoof);
+    a.shutdown().await;
 }

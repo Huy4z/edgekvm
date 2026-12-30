@@ -64,6 +64,10 @@ impl ClipboardLogic {
         self.max_bytes
     }
 
+    pub fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = if max_bytes == 0 { DEFAULT_MAX_CLIPBOARD_BYTES } else { max_bytes };
+    }
+
     pub fn current_text(&self) -> Option<&str> {
         self.current_text.as_deref()
     }
@@ -211,5 +215,13 @@ mod tests {
         assert_eq!(logic.accept_external_text(String::new()).unwrap(), None);
         assert_eq!(logic.current_text(), None);
         assert!(!logic.is_self_owned());
+
+        logic.set_max_bytes(8);
+        assert_eq!(logic.max_bytes(), 8);
+        assert!(logic.record_self_write("12345678").is_ok());
+        assert_eq!(
+            logic.accept_external_text("123456789".into()),
+            Err(ClipboardLogicError::TooLarge { bytes: 9, max: 8 })
+        );
     }
 }

@@ -1,5 +1,5 @@
 //! 单机多后台引擎模拟群测公共脚手架（真实回环 TLS 1.3 + `InMemoryDiscoveryHub` + 4 项平台模拟替身）。
-#![allow(dead_code)]
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::fs;
 use std::future::Future;

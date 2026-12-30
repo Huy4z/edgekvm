@@ -184,7 +184,7 @@ fn assembler_validates_utf8_sha256_and_truncation() {
     let done = push_text(&mut assembler, 4, owner, b"hello").unwrap().unwrap();
     assert_eq!(done.text, "hello");
     assert_eq!(done.sha256, digest(b"hello"));
-    assert_eq!(assembler.on_frame(SlowFrame::DataEnd { rev: 4 }), Err(ClipboardStreamError::UnexpectedFrame));
+    assert_eq!(assembler.push(SlowFrame::DataEnd { rev: 4 }), Err(ClipboardStreamError::UnexpectedFrame));
 }
 
 #[test]
@@ -220,9 +220,20 @@ fn assembler_rejects_out_of_order_duplicate_and_unexpected_frames() {
     assert_eq!(assembler.buffered_len(), 0);
 
     assembler.push(SlowFrame::DataStart { rev: 4, owner, total_len: 4, sha256: [0; 32] }).unwrap();
+    // 过期版本的 DataReject 不得清掉正在进行的新版本流。
     assert_eq!(
-        assembler.feed(SlowFrame::DataReject { rev: 4, reason: ClipboardRejectReason::Disabled }),
+        assembler.push(SlowFrame::DataReject { rev: 3, reason: ClipboardRejectReason::Busy }),
+        Err(ClipboardStreamError::OutOfOrder)
+    );
+    assert!(assembler.is_active());
+    assert_eq!(
+        assembler.push(SlowFrame::DataReject { rev: 4, reason: ClipboardRejectReason::Disabled }),
         Err(ClipboardStreamError::Rejected(ClipboardRejectReason::Disabled))
     );
     assert!(!assembler.is_active());
+}
+
+#[test]
+fn slow_decode_header_rejects_unknown_type_immediately() {
+    assert_eq!(kvm_proto::slow::decode_header([0x7F, 0, 0x00, 0x01, 0x00, 0x00]), Err(ProtoError::UnknownType(0x7F)));
 }

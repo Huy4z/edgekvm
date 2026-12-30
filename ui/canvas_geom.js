@@ -67,6 +67,7 @@ export function computeSharedEdges(devices) {
       const a = items[i];
       const b = items[j];
       if (a.deviceKey === b.deviceKey) continue;
+      if (overlaps(a, b)) continue;
       if (Math.abs(a.x + a.w - b.x) <= TOUCH_EPS) {
         const y1 = Math.max(a.y, b.y);
         const y2 = Math.min(a.y + a.h, b.y + b.h);

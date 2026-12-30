@@ -27,7 +27,7 @@ const CHANGE_QUEUE: usize = 128;
 pub struct WaylandClipboard {
     session: Arc<RemoteDesktopSession>,
     shared: Arc<Mutex<ClipboardLogic>>,
-    change_rx: mpsc::Receiver<ClipboardChange>,
+    change_rx: mpsc::Receiver<Result<ClipboardChange, PlatformError>>,
     task: JoinHandle<()>,
 }
 
@@ -41,7 +41,7 @@ impl WaylandClipboard {
         let max_bytes = if max_bytes == 0 { DEFAULT_MAX_CLIPBOARD_BYTES } else { max_bytes };
         let shared = Arc::new(Mutex::new(ClipboardLogic::new(max_bytes)));
         let (change_tx, change_rx) = mpsc::channel(CHANGE_QUEUE);
-        let task = tokio::spawn(run_clipboard_task(session.clone(), shared.clone(), signals, change_tx, max_bytes));
+        let task = tokio::spawn(run_clipboard_task(session.clone(), shared.clone(), signals, change_tx));
         Ok(Self { session, shared, change_rx, task })
     }
 }
@@ -54,19 +54,23 @@ impl Drop for WaylandClipboard {
 
 impl TextClipboard for WaylandClipboard {
     async fn read_text(&self) -> Result<Option<String>, PlatformError> {
-        Ok(self.shared.lock().unwrap().current_text().map(str::to_owned))
+        Ok(self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).current_text().map(str::to_owned))
     }
 
     async fn write_text(&mut self, text: &str) -> Result<(), PlatformError> {
         {
-            let mut logic = self.shared.lock().unwrap();
+            let mut logic = self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             logic.record_self_write(text).map_err(clipboard_logic_to_platform)?;
         }
         self.session.set_selection_text(&[TEXT_MIME_PRIMARY, TEXT_MIME_FALLBACK]).await
     }
 
     async fn next_change(&mut self) -> Result<ClipboardChange, PlatformError> {
-        self.change_rx.recv().await.ok_or(PlatformError::Closed)
+        self.change_rx.recv().await.unwrap_or(Err(PlatformError::Closed))
+    }
+
+    fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_max_bytes(max_bytes);
     }
 }
 
@@ -74,8 +78,7 @@ async fn run_clipboard_task(
     session: Arc<RemoteDesktopSession>,
     shared: Arc<Mutex<ClipboardLogic>>,
     mut signals: zbus::MessageStream,
-    change_tx: mpsc::Sender<ClipboardChange>,
-    max_bytes: usize,
+    change_tx: mpsc::Sender<Result<ClipboardChange, PlatformError>>,
 ) {
     while let Some(next) = signals.next().await {
         let msg = match next {
@@ -98,24 +101,40 @@ async fn run_clipboard_task(
                 }
                 let is_owner = super::portal::get_bool(&options, "session_is_owner").unwrap_or(false);
                 let mime_types = super::portal::get_str_list(&options, "mime_types").unwrap_or_default();
-                let decision = shared.lock().unwrap().owner_changed(is_owner, &mime_types);
+                let (decision, max_bytes) = {
+                    let mut logic = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    (logic.owner_changed(is_owner, &mime_types), logic.max_bytes())
+                };
                 match decision {
                     OwnerChangeDecision::IgnoreSelfWrite | OwnerChangeDecision::IgnoreNonText => {}
                     OwnerChangeDecision::Read { preferred_mime } => {
                         match read_selection_text(&session, preferred_mime, max_bytes).await {
                             Ok(Some(text)) => {
-                                let change = shared.lock().unwrap().accept_external_text(text).ok().flatten();
-                                if let Some(change) = change {
-                                    match change_tx.try_send(change) {
-                                        Ok(()) => {}
-                                        Err(tokio::sync::mpsc::error::TrySendError::Full(change)) => {
+                                let accepted = shared
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .accept_external_text(text);
+                                match accepted {
+                                    Ok(Some(change)) => {
+                                        if let Err(tokio::sync::mpsc::error::TrySendError::Full(Ok(change))) =
+                                            change_tx.try_send(Ok(change))
+                                        {
                                             debug!(sequence = change.sequence, "clipboard change queue full; dropping");
                                         }
-                                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {}
+                                    }
+                                    Ok(None) => {}
+                                    Err(ClipboardLogicError::TooLarge { bytes, max }) => {
+                                        let _ = change_tx.try_send(Err(PlatformError::ClipboardTooLarge {
+                                            byte_len: bytes,
+                                            max_bytes: max,
+                                        }));
                                     }
                                 }
                             }
                             Ok(None) => {}
+                            Err(err @ PlatformError::ClipboardTooLarge { .. }) => {
+                                let _ = change_tx.try_send(Err(err));
+                            }
                             Err(err) => debug!(error = %err, "clipboard selection read failed"),
                         }
                     }
@@ -128,7 +147,7 @@ async fn run_clipboard_task(
                     continue;
                 }
                 let (decision, text) = {
-                    let logic = shared.lock().unwrap();
+                    let logic = shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     (logic.transfer_request(&mime), logic.current_text().map(str::to_owned))
                 };
                 if !matches!(decision, TransferDecision::Serve { .. }) {
@@ -168,7 +187,8 @@ async fn write_selection_transfer(
     write_fd_all(fd, data).await
 }
 
-async fn read_fd_limited(fd: StdOwnedFd, max_bytes: usize) -> Result<Vec<u8>, PlatformError> {
+/// 从剪贴板文件描述符按流式硬上限读取字节，超限时立即截断并返回 [`PlatformError::ClipboardTooLarge`]。
+pub async fn read_fd_limited(fd: StdOwnedFd, max_bytes: usize) -> Result<Vec<u8>, PlatformError> {
     let mut file = tokio::fs::File::from_std(std::fs::File::from(fd));
     let mut out = Vec::new();
     let mut chunk = [0u8; 8192];
@@ -181,7 +201,7 @@ async fn read_fd_limited(fd: StdOwnedFd, max_bytes: usize) -> Result<Vec<u8>, Pl
             break;
         }
         if out.len() + read > max_bytes {
-            return Err(PlatformError::Unavailable(format!("clipboard payload exceeds {max_bytes} bytes")));
+            return Err(PlatformError::ClipboardTooLarge { byte_len: out.len() + read, max_bytes });
         }
         out.extend_from_slice(&chunk[..read]);
     }
@@ -218,5 +238,24 @@ mod tests {
         assert_eq!(decode_text_bytes("你好\n".as_bytes().to_vec()).as_deref(), Some("你好\n"));
         assert_eq!(decode_text_bytes(vec![0xff, 0xfe, 0xfd]), None);
         assert_eq!(decode_text_bytes(Vec::new()).as_deref(), Some(""));
+    }
+
+    #[tokio::test]
+    async fn read_fd_limited_reports_clipboard_too_large_and_respects_limit() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+
+        let (mut writer, reader) = UnixStream::pair().unwrap();
+        writer.write_all(&[b'x'; 64]).unwrap();
+        drop(writer);
+
+        let err = read_fd_limited(reader.into(), 32).await.unwrap_err();
+        match err {
+            PlatformError::ClipboardTooLarge { byte_len, max_bytes } => {
+                assert!(byte_len > 32, "expected observed byte_len > 32, got {byte_len}");
+                assert_eq!(max_bytes, 32);
+            }
+            other => panic!("expected PlatformError::ClipboardTooLarge, got {other:?}"),
+        }
     }
 }

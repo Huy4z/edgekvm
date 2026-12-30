@@ -6,6 +6,7 @@ mod sim_harness;
 use std::time::Duration;
 
 use kvm_core::LocalSwitches;
+use kvm_daemon::PairingDirection;
 use kvm_event::InputEvent;
 use kvm_event::keycode::KEY_A;
 use kvm_transport::InMemoryDiscoveryHub;
@@ -169,6 +170,84 @@ async fn peer_introduced_join_switch_off_requires_manual_approval() {
 
     // 人工审批通过后，A 与 C 立即建立 mTLS 连接。
     a.handle.approve_pending_peer(c.id(), true).await.unwrap();
+    wait_group_converged(&[&a, &b, &c]).await;
+
+    a.shutdown().await;
+    b.shutdown().await;
+    c.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_initiator_and_responder_pairings_do_not_collide_session_ids() {
+    let hub = InMemoryDiscoveryHub::new();
+    let a = SimNode::spawn(&hub, "sc1-conc-a", "Laptop-A").await;
+    let b = SimNode::spawn(&hub, "sc1-conc-b", "Desktop-B").await;
+    let c = SimNode::spawn(&hub, "sc1-conc-c", "Workstation-C").await;
+
+    // 1) A 先向 B 发起配对并保持挂起（A 作为 Initiator）。
+    let a_init = a.handle.start_pairing(b.addr().to_string()).await.unwrap();
+    assert_eq!(a_init.role, PairingDirection::Initiator);
+
+    wait_until("B sees pending responder pairing from A", Duration::from_secs(3), || async {
+        b.handle
+            .snapshot()
+            .await
+            .map(|s| s.pending_pairings.iter().any(|p| p.peer_device_id == a.id()))
+            .unwrap_or(false)
+    })
+    .await;
+
+    // 2) 在 A↔B 尚未确认时，C 并发向 A 发起配对（A 同时成为 Responder）。
+    let c_init = c.handle.start_pairing(a.addr().to_string()).await.unwrap();
+    assert_eq!(c_init.role, PairingDirection::Initiator);
+
+    wait_until("A sees pending responder pairing from C", Duration::from_secs(3), || async {
+        a.handle
+            .snapshot()
+            .await
+            .map(|s| {
+                s.pending_pairings.iter().any(|p| p.peer_device_id == c.id() && p.role == PairingDirection::Responder)
+            })
+            .unwrap_or(false)
+    })
+    .await;
+
+    // 3) A 必须同时保留两条挂起会话且 session_id 互不撞号，前序 A↔B 的确认通道不得被覆盖丢弃。
+    let snap_a = a.handle.snapshot().await.unwrap();
+    assert_eq!(
+        snap_a.pending_pairings.len(),
+        2,
+        "A must keep both concurrent initiator and responder pairings, got: {:?}",
+        snap_a.pending_pairings
+    );
+    let a_for_b = snap_a
+        .pending_pairings
+        .iter()
+        .find(|p| p.peer_device_id == b.id() && p.role == PairingDirection::Initiator)
+        .expect("A must retain initiator pairing with B");
+    let a_for_c = snap_a
+        .pending_pairings
+        .iter()
+        .find(|p| p.peer_device_id == c.id() && p.role == PairingDirection::Responder)
+        .expect("A must retain responder pairing with C");
+    assert_ne!(a_for_b.session_id, a_for_c.session_id, "concurrent pairing session_ids must not collide");
+
+    let b_resp = b
+        .handle
+        .snapshot()
+        .await
+        .unwrap()
+        .pending_pairings
+        .into_iter()
+        .find(|p| p.peer_device_id == a.id())
+        .expect("B pending pairing from A");
+
+    // 4) 先后确认两条并发会话，三台设备最终均成功入群并直连。
+    a.handle.respond_pairing(a_for_b.session_id, true).await.unwrap();
+    b.handle.respond_pairing(b_resp.session_id, true).await.unwrap();
+    a.handle.respond_pairing(a_for_c.session_id, true).await.unwrap();
+    c.handle.respond_pairing(c_init.session_id, true).await.unwrap();
+
     wait_group_converged(&[&a, &b, &c]).await;
 
     a.shutdown().await;

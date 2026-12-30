@@ -4,6 +4,8 @@
 //! 这样 Linux 端零转换，将来 Windows 端只需做一次扫描码查表。
 //! 本 crate 不依赖任何操作系统接口，可在任意平台测试。
 
+#![forbid(unsafe_code)]
+
 pub mod keycode;
 
 /// 滚轮方向。

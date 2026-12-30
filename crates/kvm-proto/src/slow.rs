@@ -98,12 +98,8 @@ fn max_payload_for_type(t: u8) -> Option<usize> {
 pub fn decode_header(h: [u8; SLOW_HEADER_LEN]) -> Result<(u8, usize), ProtoError> {
     let t = h[0];
     let len = u32::from_be_bytes([h[2], h[3], h[4], h[5]]) as usize;
-    if len > MAX_SLOW_PAYLOAD {
-        return Err(ProtoError::BadLength { ty: t, len });
-    }
-    if let Some(max) = max_payload_for_type(t)
-        && len > max
-    {
+    let max = max_payload_for_type(t).ok_or(ProtoError::UnknownType(t))?;
+    if len > MAX_SLOW_PAYLOAD || len > max {
         return Err(ProtoError::BadLength { ty: t, len });
     }
     Ok((t, len))
@@ -300,18 +296,15 @@ impl ClipboardStreamAssembler {
                 let text = String::from_utf8(active.buf).map_err(|_| ClipboardStreamError::InvalidUtf8)?;
                 Ok(Some(ClipboardText { rev: active.rev, owner: active.owner, sha256: active.sha256, text }))
             }
-            SlowFrame::DataReject { rev: _, reason } => {
+            SlowFrame::DataReject { rev, reason } => {
+                if let Some(active) = &self.active
+                    && active.rev != rev
+                {
+                    return Err(ClipboardStreamError::OutOfOrder);
+                }
                 self.clear();
                 Err(ClipboardStreamError::Rejected(reason))
             }
         }
-    }
-
-    pub fn on_frame(&mut self, frame: SlowFrame) -> Result<Option<ClipboardText>, ClipboardStreamError> {
-        self.push(frame)
-    }
-
-    pub fn feed(&mut self, frame: SlowFrame) -> Result<Option<ClipboardText>, ClipboardStreamError> {
-        self.push(frame)
     }
 }

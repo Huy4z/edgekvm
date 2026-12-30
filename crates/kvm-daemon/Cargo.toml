@@ -3,6 +3,10 @@ name = "kvm-daemon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
 
 [[bin]]
 name = "edgekvm"
@@ -24,3 +28,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 ring.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+kvm-platform = { workspace = true, features = ["test-utils"] }
+kvm-transport = { workspace = true, features = ["test-utils"] }

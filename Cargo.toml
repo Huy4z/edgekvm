@@ -6,6 +6,46 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+# 生产代码禁止 panic 家族与调试残留（测试代码由 clippy.toml 豁免）
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+exit = "deny"
+mem_forget = "deny"
+lossy_float_literal = "deny"
+rest_pat_in_fully_bound_structs = "deny"
+fn_to_numeric_cast_any = "deny"
+verbose_file_reads = "deny"
+
+# 一期高信号、零噪音 pedantic 护栏（配合 -D warnings 锁死）
+checked_conversions = "warn"
+cloned_instead_of_copied = "warn"
+explicit_iter_loop = "warn"
+flat_map_option = "warn"
+implicit_clone = "warn"
+inconsistent_struct_constructor = "warn"
+inefficient_to_string = "warn"
+macro_use_imports = "warn"
+manual_instant_elapsed = "warn"
+manual_string_new = "warn"
+mut_mut = "warn"
+needless_bitwise_bool = "warn"
+needless_for_each = "warn"
+ref_option_ref = "warn"
+same_functions_in_if_condition = "warn"
+semicolon_if_nothing_returned = "warn"
+unnecessary_join = "warn"
+unnested_or_patterns = "warn"
+zero_sized_map_values = "warn"
 
 [workspace.dependencies]
 kvm-event = { path = "crates/kvm-event" }

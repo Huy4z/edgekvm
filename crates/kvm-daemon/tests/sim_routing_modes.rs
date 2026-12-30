@@ -297,3 +297,132 @@ async fn left_alt_digit_shortcut_directly_switches_focus_in_simulated_group() {
     b.shutdown().await;
     c.shutdown().await;
 }
+
+#[test]
+fn windows_keyboard_hook_switches_focus_from_local_via_left_alt_digit_without_stuck_keys() {
+    use std::time::Instant;
+
+    use kvm_core::PeerGroupEngine;
+    use kvm_event::keycode::KEY_TAB;
+    use kvm_layout::DisplayGroup;
+    use kvm_platform::CaptureEvent;
+    use kvm_platform::windows::capture_logic::{HookDisposition, WindowsKeyboardHookLogic};
+    use kvm_proto::{DeviceId, ScreenId};
+    use sim_harness::default_screen_1080p;
+
+    const KEY_2: u16 = KEY_1 + 1;
+
+    let dev_a = DeviceId([1; 32]);
+    let dev_b = DeviceId([2; 32]);
+    let group_a = DisplayGroup::new(dev_a, ScreenId::from("main"), vec![default_screen_1080p("main")]);
+    let group_b = DisplayGroup::new(dev_b, ScreenId::from("main"), vec![default_screen_1080p("main")]);
+
+    let now = Instant::now();
+    let mut engine = PeerGroupEngine::new(dev_a, "Win-A", group_a, now);
+    engine.pair_device(dev_b, "Peer-B", vec![]);
+    // 把远端设备 B 摆在悬空位置（无任何共享边），验证本地焦点下仍可用 LeftAlt + 2 切入。
+    engine.workspace_mut().add_device(group_b, 5000, 0).unwrap();
+    assert!(engine.workspace().shared_edges().is_empty(), "remote device B must be floating with no shared edge");
+    let _ = engine.on_peer_connected(dev_b, now);
+    assert_eq!(engine.routing().focused_device, dev_a);
+    assert!(!engine.grab_mask().keyboard);
+
+    let mut hook = WindowsKeyboardHookLogic::new();
+
+    // 1) 普通本机键入与 Alt+Tab、Ctrl+Alt+2 在本地放行态下必须完全放行，不触发远端切焦。
+    for (code, pressed) in [
+        (KEY_A, true),
+        (KEY_A, false),
+        (KEY_LEFTALT, true),
+        (KEY_TAB, true),
+        (KEY_TAB, false),
+        (KEY_LEFTALT, false),
+        (KEY_LEFTCTRL, true),
+        (KEY_LEFTALT, true),
+        (KEY_2, true),
+        (KEY_2, false),
+        (KEY_LEFTALT, false),
+        (KEY_LEFTCTRL, false),
+    ] {
+        let out = hook.on_key(Some(code), pressed, engine.grab_mask().keyboard);
+        assert_eq!(out.disposition, HookDisposition::Pass, "ordinary local key {code} ({pressed}) must pass");
+        for ev in out.events {
+            if let CaptureEvent::Input(input) = ev {
+                let _ = engine.on_local_input(input, now);
+            }
+        }
+    }
+    assert_eq!(engine.routing().focused_device, dev_a);
+    assert!(!engine.grab_mask().keyboard);
+
+    // 2) 本地焦点下按 LeftAlt + 2 -> 放行 LeftAlt down，吞并 2 down，并将焦点切到悬空远端 B。
+    let alt_down = hook.on_key(Some(KEY_LEFTALT), true, engine.grab_mask().keyboard);
+    assert_eq!(alt_down.disposition, HookDisposition::Pass);
+    for ev in alt_down.events {
+        if let CaptureEvent::Input(input) = ev {
+            let _ = engine.on_local_input(input, now);
+        }
+    }
+
+    let digit_down = hook.on_key(Some(KEY_2), true, engine.grab_mask().keyboard);
+    assert_eq!(digit_down.disposition, HookDisposition::Swallow, "focus shortcut digit must be swallowed from Windows");
+    for ev in digit_down.events {
+        if let CaptureEvent::Input(input) = ev {
+            let _ = engine.on_local_input(input, now);
+        }
+    }
+    assert_eq!(engine.routing().focused_device, dev_b, "LeftAlt + 2 from local Windows must focus remote device B");
+    assert!(engine.grab_mask().keyboard, "keyboard grab must activate after switching focus to B");
+
+    // 3) 松开 2 与 LeftAlt：2 up 必须被吞并，而先前放行给 Windows 的 LeftAlt up 必须放行给 Windows 防卡键；
+    //    同时远端 outbound_key_guard 不得残留任何按键。
+    let digit_up = hook.on_key(Some(KEY_2), false, engine.grab_mask().keyboard);
+    assert_eq!(digit_up.disposition, HookDisposition::Swallow);
+    for ev in digit_up.events {
+        if let CaptureEvent::Input(input) = ev {
+            let _ = engine.on_local_input(input, now);
+        }
+    }
+
+    let alt_up = hook.on_key(Some(KEY_LEFTALT), false, engine.grab_mask().keyboard);
+    assert_eq!(
+        alt_up.disposition,
+        HookDisposition::Pass,
+        "LeftAlt up must pass to Windows because LeftAlt down was passed to Windows"
+    );
+    for ev in alt_up.events {
+        if let CaptureEvent::Input(input) = ev {
+            let _ = engine.on_local_input(input, now);
+        }
+    }
+    assert!(engine.outbound_key_guard().is_empty(), "remote key guard must stay clean after shortcut switch");
+
+    // 4) 切入远端后再按普通键 A，必须吞并并正常发往远端 B；随后按 LeftAlt + 1 切回本机 A。
+    let a_down = hook.on_key(Some(KEY_A), true, engine.grab_mask().keyboard);
+    assert_eq!(a_down.disposition, HookDisposition::Swallow);
+    for ev in a_down.events {
+        if let CaptureEvent::Input(input) = ev {
+            let _ = engine.on_local_input(input, now);
+        }
+    }
+    let a_up = hook.on_key(Some(KEY_A), false, engine.grab_mask().keyboard);
+    assert_eq!(a_up.disposition, HookDisposition::Swallow);
+    for ev in a_up.events {
+        if let CaptureEvent::Input(input) = ev {
+            let _ = engine.on_local_input(input, now);
+        }
+    }
+    assert!(engine.outbound_key_guard().is_empty());
+
+    for (code, pressed) in [(KEY_LEFTALT, true), (KEY_1, true), (KEY_1, false), (KEY_LEFTALT, false)] {
+        let out = hook.on_key(Some(code), pressed, engine.grab_mask().keyboard);
+        for ev in out.events {
+            if let CaptureEvent::Input(input) = ev {
+                let _ = engine.on_local_input(input, now);
+            }
+        }
+    }
+    assert_eq!(engine.routing().focused_device, dev_a, "LeftAlt + 1 must switch focus back to local Windows");
+    assert!(!engine.grab_mask().keyboard);
+    assert!(engine.outbound_key_guard().is_empty());
+}

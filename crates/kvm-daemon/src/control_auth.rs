@@ -18,6 +18,9 @@ pub enum ControlError {
     /// 监听或 I/O 失败。
     #[error("control server I/O error: {0}")]
     Io(#[from] std::io::Error),
+    /// 系统密码学随机数源不可用。
+    #[error("system CSPRNG unavailable")]
+    RngUnavailable,
 }
 
 /// 口令校验失败的具体原因（映射为 401 JSON 错误码）。
@@ -62,18 +65,22 @@ impl AuthError {
 pub struct AuthRequest<'a> {
     pub method: &'a str,
     pub path: &'a str,
-    pub host: Option<&'a str>,
-    pub origin: Option<&'a str>,
     pub authorization: Option<&'a str>,
     pub x_edgekvm_token: Option<&'a str>,
     pub query_token: Option<&'a str>,
 }
 
 /// 本机控制接口口令校验器。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ControlAuth {
     token: String,
     port: u16,
+}
+
+impl std::fmt::Debug for ControlAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlAuth").field("port", &self.port).field("token", &"<redacted>").finish()
+    }
 }
 
 impl ControlAuth {
@@ -85,22 +92,23 @@ impl ControlAuth {
         &self.token
     }
 
-    pub const fn port(&self) -> u16 {
-        self.port
-    }
-
-    pub fn authorize(&self, req: &AuthRequest<'_>) -> Result<(), AuthError> {
-        self.validate_host_origin(req.host, req.origin)?;
-        self.authorize_token(req)
-    }
-
-    /// 仅校验 `Host`/`Origin` 回环来源边界（静态资源同样适用）。
-    pub fn validate_host_origin(&self, host: Option<&str>, origin: Option<&str>) -> Result<(), AuthError> {
+    /// 仅校验 `Host`/`Origin`/`Referer` 回环来源边界（静态资源同样适用）。
+    pub fn validate_host_origin(
+        &self,
+        host: Option<&str>,
+        origin: Option<&str>,
+        referer: Option<&str>,
+    ) -> Result<(), AuthError> {
         if !is_valid_host(host, self.port) {
             return Err(AuthError::ForbiddenHost);
         }
         if let Some(origin) = origin
             && !is_valid_origin(origin, self.port)
+        {
+            return Err(AuthError::ForbiddenOrigin);
+        }
+        if let Some(referer) = referer
+            && !is_valid_referer(referer, self.port)
         {
             return Err(AuthError::ForbiddenOrigin);
         }
@@ -146,6 +154,16 @@ pub fn is_valid_origin(origin: &str, port: u16) -> bool {
     valid_loopback_port_suffix(authority, port)
 }
 
+/// 校验 `Referer` 请求头的来源部分必须匹配当前端口的回环地址。
+pub fn is_valid_referer(referer: &str, port: u16) -> bool {
+    let lower = referer.trim().to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("http://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    valid_loopback_port_suffix(authority, port)
+}
+
 fn extract_candidate<'a>(req: &'a AuthRequest<'a>) -> Option<&'a str> {
     if let Some(auth) = req.authorization {
         if let Some((scheme, rest)) = auth.split_once(' ')
@@ -178,16 +196,16 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// 生成 256 位密码学安全的一次性随机口令（64 位小写十六进制）。
-pub fn generate_token() -> String {
+pub fn generate_token() -> Result<String, ControlError> {
     let rng = SystemRandom::new();
     let mut bytes = [0u8; 32];
-    rng.fill(&mut bytes).expect("system CSPRNG unavailable");
+    rng.fill(&mut bytes).map_err(|_| ControlError::RngUnavailable)?;
     let mut out = String::with_capacity(64);
     for byte in bytes {
         use std::fmt::Write as _;
         let _ = write!(out, "{byte:02x}");
     }
-    out
+    Ok(out)
 }
 
 /// 解析并校验控制接口绑定地址：只允许回环地址。
@@ -216,11 +234,15 @@ mod tests {
 
     #[test]
     fn generated_tokens_are_64_hex_chars_and_unique() {
-        let first = generate_token();
-        let second = generate_token();
+        let first = generate_token().unwrap();
+        let second = generate_token().unwrap();
         assert_eq!(first.len(), 64);
         assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(first, second);
+        let auth = ControlAuth::new(first.clone(), 24801);
+        let debug = format!("{auth:?}");
+        assert!(!debug.contains(&first), "ControlAuth Debug must redact token");
+        assert!(debug.contains("<redacted>"));
     }
 
     #[test]

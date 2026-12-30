@@ -123,9 +123,10 @@ impl Connection {
     }
 
     /// 内存中的一对连接（测试用）：走真实的编解码和读写任务，只是不经过网卡。
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn pair() -> (Connection, Connection) {
         let (a, b) = tokio::io::duplex(64 * 1024);
-        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
         (Connection::spawn(a, addr, None), Connection::spawn(b, addr, None))
     }
 }

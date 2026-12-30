@@ -6,9 +6,13 @@
 //! 底层连接通过 [`TransportBackend`] / [`PeerTransport`] 抽象，便于替换为其他传输实现；
 //! 旧的 [`Connection`] / [`TcpListener`] 保留以兼容单连接调用方。
 
+#![forbid(unsafe_code)]
+
 mod channel;
 mod connection;
 mod discovery;
+#[cfg(any(test, feature = "test-utils"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod discovery_mock;
 mod discovery_packet;
 mod discovery_udp;
@@ -37,6 +41,7 @@ pub use discovery::{
     MAX_HOSTNAME_LEN, MAX_PEERS, MAX_PER_SOURCE, broadcast_for, is_valid_lan_source, is_virtual_nic_name,
     resolve_manual_addresses, select_physical_interfaces,
 };
+#[cfg(any(test, feature = "test-utils"))]
 pub use discovery_mock::{InMemoryDiscoveryHub, MockDiscovery};
 pub use discovery_udp::{
     UdpDiscovery, compute_firewall_warning, counts_as_lan_firewall_feedback, discover_local_interfaces,

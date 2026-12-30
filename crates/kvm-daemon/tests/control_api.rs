@@ -291,3 +291,145 @@ async fn pairing_flow_can_be_driven_entirely_through_http_control_api() {
     a.shutdown().await;
     b.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_hardening_rejects_duplicate_headers_transfer_encoding_and_bad_referer() {
+    let hub = InMemoryDiscoveryHub::new();
+    let node = SimNode::spawn(&hub, "ctrl-harden", "Harden-A").await;
+    let server = start_control(&node).await;
+    let addr = server.local_addr();
+    let token = server.token().to_string();
+    let auth = format!("Bearer {token}");
+    let host = format!("127.0.0.1:{}", addr.port());
+    let valid_referer = format!("http://{host}/");
+
+    // 正常 API 响应必须携带 nosniff 且允许合法回环 Referer。
+    let ok = http_request(
+        addr,
+        "GET",
+        "/api/state",
+        &[("Authorization", auth.as_str()), ("Referer", valid_referer.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.headers.get("x-content-type-options").map(String::as_str), Some("nosniff"));
+
+    // 非回环 Referer -> 403 forbidden_origin。
+    let bad_ref = http_request(
+        addr,
+        "GET",
+        "/api/state",
+        &[("Authorization", auth.as_str()), ("Referer", "http://evil.example/page")],
+        None,
+    )
+    .await;
+    assert_eq!(bad_ref.status, 403);
+    assert_eq!(bad_ref.json()["error"], "forbidden_origin");
+
+    // 重复关键请求头（Host / Origin / Content-Length / Authorization）与 Transfer-Encoding -> 400。
+    let dup_host = http_request(
+        addr,
+        "GET",
+        "/api/state",
+        &[("Host", host.as_str()), ("Host", host.as_str()), ("Authorization", auth.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(dup_host.status, 400);
+
+    let dup_origin = http_request(
+        addr,
+        "GET",
+        "/api/state",
+        &[
+            ("Origin", format!("http://{host}").as_str()),
+            ("Origin", format!("http://{host}").as_str()),
+            ("Authorization", auth.as_str()),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(dup_origin.status, 400);
+
+    let dup_cl = http_request(
+        addr,
+        "POST",
+        "/api/switches",
+        &[("Authorization", auth.as_str()), ("Content-Length", "2"), ("Content-Length", "2")],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(dup_cl.status, 400);
+
+    let dup_auth = http_request(
+        addr,
+        "GET",
+        "/api/state",
+        &[("Authorization", auth.as_str()), ("Authorization", auth.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(dup_auth.status, 400);
+
+    let te = http_request(
+        addr,
+        "POST",
+        "/api/switches",
+        &[("Authorization", auth.as_str()), ("Transfer-Encoding", "chunked")],
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(te.status, 400);
+
+    server.shutdown().await;
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connection_limit_returns_503_and_never_stalls_recovery_or_shutdown() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpStream;
+
+    let hub = InMemoryDiscoveryHub::new();
+    let node = SimNode::spawn(&hub, "ctrl-busy", "Busy-A").await;
+    let server = start_control(&node).await;
+    let addr = server.local_addr();
+    let token = server.token().to_string();
+
+    // 占满全部 64 条并发控制连接。
+    let mut held = Vec::with_capacity(64);
+    for _ in 0..64 {
+        held.push(TcpStream::connect(addr).await.unwrap());
+    }
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 第 65 条连接应立即收到 503 server_busy JSON，且不阻塞主循环。
+    let mut overflow = TcpStream::connect(addr).await.unwrap();
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(1), overflow.read_to_end(&mut raw))
+        .await
+        .expect("503 busy response must arrive promptly")
+        .unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 503 Service Unavailable"), "unexpected 503 head: {text:?}");
+    assert!(text.contains("server_busy"), "expected server_busy error code: {text:?}");
+
+    // 释放 1 条连接后，正常受鉴权控制接口立刻恢复可用。
+    drop(held.pop());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let auth = format!("Bearer {token}");
+    let ok = http_request(addr, "GET", "/api/state", &[("Authorization", auth.as_str())], None).await;
+    assert_eq!(ok.status, 200);
+
+    // 再次占满并触发 503 后立刻 shutdown，必须远快于常规 5s 写超时完成。
+    held.push(TcpStream::connect(addr).await.unwrap());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _extra = TcpStream::connect(addr).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(1), server.shutdown())
+        .await
+        .expect("ControlServer::shutdown must not be stalled by busy 503 responses");
+
+    drop(held);
+    node.shutdown().await;
+}

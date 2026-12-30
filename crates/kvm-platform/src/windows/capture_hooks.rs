@@ -4,7 +4,6 @@
 //! 绝不等待网络或慢锁（Windows 会静默摘除超时的低级钩子）。
 
 use std::cell::Cell;
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -12,9 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use kvm_event::InputEvent;
-use kvm_event::keycode::{
-    BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE, KEY_BACKSPACE, KEY_LEFTALT, KEY_LEFTCTRL,
-};
+use kvm_event::keycode::{BTN_EXTRA, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, BTN_SIDE};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
@@ -31,6 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::EDGEKVM_MAGIC;
+use super::capture_logic::{HookDisposition, WindowsKeyboardHookLogic};
 use super::geometry::{self, LocalActivityThrottle};
 use super::scancode;
 use crate::{CaptureEvent, EdgePortalSegment};
@@ -50,8 +48,7 @@ pub(crate) struct CaptureShared {
 pub(crate) struct HookRuntime {
     pub(crate) shared: Arc<CaptureShared>,
     prev_mouse: Option<(i32, i32)>,
-    held_keys: HashSet<u16>,
-    escape_latched: bool,
+    keyboard_logic: WindowsKeyboardHookLogic,
     applied_pointer_grab: bool,
     local_activity_throttle: LocalActivityThrottle,
 }
@@ -61,8 +58,7 @@ impl HookRuntime {
         Self {
             shared,
             prev_mouse,
-            held_keys: HashSet::new(),
-            escape_latched: false,
+            keyboard_logic: WindowsKeyboardHookLogic::new(),
             applied_pointer_grab: false,
             local_activity_throttle: LocalActivityThrottle::default(),
         }
@@ -191,34 +187,15 @@ pub(crate) unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARA
         };
         let extended = (info.flags & LLKHF_EXTENDED) != 0;
         let evdev = scancode::hook_to_evdev(info.scanCode, extended, info.vkCode as u16);
-        if let Some(key) = evdev {
-            if pressed {
-                runtime.held_keys.insert(key);
-            } else {
-                runtime.held_keys.remove(&key);
-            }
+        let grabbed = runtime.shared.keyboard_grabbed.load(Ordering::Relaxed);
+        let outcome = runtime.keyboard_logic.on_key(evdev, pressed, grabbed);
+        for event in outcome.events {
+            let _ = runtime.shared.events.send(event);
         }
-        let chord = runtime.held_keys.contains(&KEY_LEFTCTRL)
-            && runtime.held_keys.contains(&KEY_LEFTALT)
-            && runtime.held_keys.contains(&KEY_BACKSPACE);
-        if chord {
-            if !runtime.escape_latched {
-                runtime.escape_latched = true;
-                let _ = runtime.shared.events.send(CaptureEvent::EscapeHotkeyTriggered);
-            }
-        } else {
-            runtime.escape_latched = false;
+        match outcome.disposition {
+            HookDisposition::Pass => CaptureDecision::Pass,
+            HookDisposition::Swallow => CaptureDecision::Swallow,
         }
-        if runtime.shared.keyboard_grabbed.load(Ordering::Relaxed) {
-            if let Some(key) = evdev {
-                let _ = runtime.shared.events.send(CaptureEvent::Input(InputEvent::Key { code: key, pressed }));
-            }
-            return CaptureDecision::Swallow;
-        }
-        if pressed {
-            let _ = runtime.shared.events.send(CaptureEvent::LocalActivity);
-        }
-        CaptureDecision::Pass
     });
     match decision {
         Some(CaptureDecision::Swallow) => 1,

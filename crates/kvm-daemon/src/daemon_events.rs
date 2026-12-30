@@ -9,7 +9,7 @@ use kvm_transport::{DiscoveryReport, PeerEvent};
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use crate::daemon_actions::DaemonRuntime;
+use crate::daemon_actions::{DaemonRuntime, lock_trust_read, lock_trust_write};
 use crate::daemon_clipboard::ClipboardTaskEvent;
 use crate::daemon_pairing::PairingTaskEvent;
 use crate::daemon_state::DaemonEvent;
@@ -107,9 +107,8 @@ where
     match event {
         PeerEvent::Connected { device_id, peer_addr, initiated_by_local } => {
             if initiated_by_local {
-                if let Ok(mut store) = rt.trust.write() {
-                    let _ = store.update_addrs_verified(device_id, peer_addr);
-                }
+                let mut store = lock_trust_write(&rt.trust);
+                let _ = store.update_addrs_verified(device_id, peer_addr);
             } else {
                 refresh_responder_peer_ip(rt, device_id, peer_addr);
             }
@@ -236,20 +235,22 @@ pub(crate) async fn handle_clipboard_task_event<D, C, I, B>(
 /// 避免发起方 DHCP 换 IP 后响应方回拨慢通道继续打到旧 IP。
 fn refresh_responder_peer_ip<D, C, I, B>(rt: &DaemonRuntime<D, C, I, B>, device_id: DeviceId, peer_addr: SocketAddr) {
     let mut updated_addrs: Option<Vec<SocketAddr>> = None;
-    if let Ok(mut store) = rt.trust.write()
-        && let Some(record) = store.peer(device_id)
-        && let Some(&first) = record.last_addrs.first()
-        && first.ip() != peer_addr.ip()
     {
-        let refreshed = SocketAddr::new(peer_addr.ip(), first.port());
-        let mut addrs = vec![refreshed];
-        for addr in &record.last_addrs {
-            if !addrs.contains(addr) {
-                addrs.push(*addr);
+        let mut store = lock_trust_write(&rt.trust);
+        if let Some(record) = store.peer(device_id)
+            && let Some(&first) = record.last_addrs.first()
+            && first.ip() != peer_addr.ip()
+        {
+            let refreshed = SocketAddr::new(peer_addr.ip(), first.port());
+            let mut addrs = vec![refreshed];
+            for addr in &record.last_addrs {
+                if !addrs.contains(addr) {
+                    addrs.push(*addr);
+                }
             }
+            let _ = store.update_addrs_verified(device_id, refreshed);
+            updated_addrs = Some(addrs);
         }
-        let _ = store.update_addrs_verified(device_id, refreshed);
-        updated_addrs = Some(addrs);
     }
     if let Some(addrs) = updated_addrs {
         rt.pool.upsert_trusted_peer(device_id, addrs);
@@ -298,17 +299,17 @@ pub(crate) fn handle_discovery_report<D, C, I, B>(rt: &mut DaemonRuntime<D, C, I
         let candidate = peer.socket_addr();
         let mut addrs = vec![candidate];
         let mut primary_matches = false;
-        if let Ok(mut store) = rt.trust.write()
-            && let Some(record) = store.peer(peer.device_id)
         {
-            primary_matches = record.last_addrs.first().copied() == Some(candidate);
-            for addr in &record.last_addrs {
-                if !addrs.contains(addr) {
-                    addrs.push(*addr);
+            // ADR-0001：未鉴权 UDP 发现报文仅作为拨号候选地址，绝不写入 TrustStore；
+            // 只有在 mTLS 验证对端 32 字节指纹（PeerEvent::Connected）后才刷新持久化地址缓存。
+            let store = lock_trust_read(&rt.trust);
+            if let Some(record) = store.peer(peer.device_id) {
+                primary_matches = record.last_addrs.first().copied() == Some(candidate);
+                for addr in &record.last_addrs {
+                    if !addrs.contains(addr) {
+                        addrs.push(*addr);
+                    }
                 }
-            }
-            if !primary_matches {
-                let _ = store.update_addrs_verified(peer.device_id, candidate);
             }
         }
         if !rt.pool.is_connected(peer.device_id) || !primary_matches {

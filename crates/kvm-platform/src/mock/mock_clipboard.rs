@@ -20,17 +20,18 @@ struct ClipboardState {
     sequence: u64,
     writes: Vec<WriteRecord>,
     self_write_marker: Option<u64>,
+    max_bytes: Option<usize>,
 }
 
 pub struct MockTextClipboard {
     shared: Arc<Mutex<ClipboardState>>,
-    rx: mpsc::Receiver<ClipboardChange>,
+    rx: mpsc::Receiver<Result<ClipboardChange, PlatformError>>,
 }
 
 #[derive(Clone)]
 pub struct MockTextClipboardHandle {
     shared: Arc<Mutex<ClipboardState>>,
-    tx: mpsc::Sender<ClipboardChange>,
+    tx: mpsc::Sender<Result<ClipboardChange, PlatformError>>,
 }
 
 impl MockTextClipboard {
@@ -45,7 +46,8 @@ impl MockTextClipboard {
 
     fn build(initial: Option<String>) -> (Self, MockTextClipboardHandle) {
         let sequence = u64::from(initial.is_some());
-        let state = ClipboardState { current: initial, sequence, writes: Vec::new(), self_write_marker: None };
+        let state =
+            ClipboardState { current: initial, sequence, writes: Vec::new(), self_write_marker: None, max_bytes: None };
         let shared = Arc::new(Mutex::new(state));
         let (tx, rx) = mpsc::channel(64);
         (Self { shared: shared.clone(), rx }, MockTextClipboardHandle { shared, tx })
@@ -53,6 +55,10 @@ impl MockTextClipboard {
 }
 
 impl MockTextClipboardHandle {
+    pub fn max_bytes(&self) -> Option<usize> {
+        self.shared.lock().unwrap().max_bytes
+    }
+
     pub fn current_text(&self) -> Option<String> {
         self.shared.lock().unwrap().current.clone()
     }
@@ -80,8 +86,13 @@ impl MockTextClipboardHandle {
             shared.self_write_marker = None;
             ClipboardChange { text, sequence: shared.sequence }
         };
-        let _ = self.tx.send(change.clone()).await;
+        let _ = self.tx.send(Ok(change.clone())).await;
         change
+    }
+
+    /// 模拟平台层（如 Wayland 流式读取）在读满上限前提前截断并返回超限错误。
+    pub async fn simulate_too_large(&self, byte_len: usize, max_bytes: usize) {
+        let _ = self.tx.send(Err(PlatformError::ClipboardTooLarge { byte_len, max_bytes })).await;
     }
 
     /// 模拟第三方剪贴板历史工具把当前文本原样重新写回系统剪贴板。
@@ -112,7 +123,11 @@ impl TextClipboard for MockTextClipboard {
     }
 
     async fn next_change(&mut self) -> Result<ClipboardChange, PlatformError> {
-        self.rx.recv().await.ok_or(PlatformError::Closed)
+        self.rx.recv().await.unwrap_or(Err(PlatformError::Closed))
+    }
+
+    fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.shared.lock().unwrap().max_bytes = Some(max_bytes);
     }
 }
 

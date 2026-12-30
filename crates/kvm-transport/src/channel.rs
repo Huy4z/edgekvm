@@ -110,12 +110,21 @@ impl PeerLink {
             let mut buf = Vec::with_capacity(batch_limit.min(4096));
             while let Some(first) = out_rx.recv().await {
                 buf.clear();
-                first.encode(&mut buf);
+                if let Err(err) = first.try_encode(&mut buf) {
+                    warn!(%peer_addr, error = %err, "dropping unencodable fast frame");
+                }
                 while buf.len() < batch_limit {
                     match out_rx.try_recv() {
-                        Ok(frame) => frame.encode(&mut buf),
+                        Ok(frame) => {
+                            if let Err(err) = frame.try_encode(&mut buf) {
+                                warn!(%peer_addr, error = %err, "dropping unencodable fast frame");
+                            }
+                        }
                         Err(_) => break,
                     }
+                }
+                if buf.is_empty() {
+                    continue;
                 }
                 if let Err(e) = async {
                     writer.write_all(&buf).await?;

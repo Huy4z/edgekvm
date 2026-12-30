@@ -1,5 +1,5 @@
 //! 本机控制接口边界测试的轻量回环 HTTP/SSE 客户端脚手架（不依赖浏览器或额外 crate）。
-#![allow(dead_code)]
+#![allow(dead_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::HashMap;
 use std::net::SocketAddr;

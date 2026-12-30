@@ -40,6 +40,11 @@ pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+/// 指纹校验不看主机名，这里统一提供满足 rustls SNI 接口的占位名。
+pub(crate) fn placeholder_server_name() -> Result<ServerName<'static>, TransportError> {
+    ServerName::try_from("edgekvm").map_err(|_| TransportError::Handshake("invalid placeholder SNI".to_string()))
+}
+
 /// Build a strict `edgekvm/1` TLS 1.3 listener config backed by a live trust set.
 pub(crate) fn business_listener_config(
     identity: &Identity,

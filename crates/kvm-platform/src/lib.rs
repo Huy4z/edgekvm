@@ -6,7 +6,7 @@
 //! - [`InputInjector`] 注入键鼠、绝对入口落点与全量松键释放；
 //! - [`TextClipboard`] 读写并监听纯文本剪贴板。
 //!
-//! 自动化测试走 [`mock`] 内存假设备；单机调试可用 [`NullCapture`] /
+//! 自动化测试走 `mock`（启用 `test-utils` feature）内存假设备；单机调试可用 [`NullCapture`] /
 //! [`NullInjector`] / [`NullDisplayGroup`] / [`NullClipboard`]。
 
 use thiserror::Error;
@@ -18,6 +18,8 @@ mod null;
 pub use null::*;
 pub use traits::*;
 
+#[cfg(any(test, feature = "test-utils"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 pub mod mock;
 
 pub mod wayland;
@@ -44,4 +46,6 @@ pub enum PlatformError {
     Backpressure,
     #[error("operation timed out: {0}")]
     Timeout(&'static str),
+    #[error("clipboard payload {byte_len} bytes exceeds limit {max_bytes} bytes")]
+    ClipboardTooLarge { byte_len: usize, max_bytes: usize },
 }
