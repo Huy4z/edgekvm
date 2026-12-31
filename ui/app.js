@@ -305,7 +305,8 @@ function init() {
   cacheDom();
   state.canvas = new WorkspaceCanvas(dom.stageCanvas, {
     onStatus: (text) => setStatus(text),
-    onDragEnd: (deviceKey, x, y) => handleDragEnd(deviceKey, x, y),
+    onDragEnd: (deviceKey, rawX, rawY, previewX, previewY) =>
+      handleDragEnd(deviceKey, rawX, rawY, previewX, previewY),
   });
   state.actions = {
     startWithToken,

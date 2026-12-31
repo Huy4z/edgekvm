@@ -147,28 +147,53 @@ export async function handleScan() {
   }
 }
 
-export async function handleDragEnd(deviceKey, x, y) {
+// 每次拖拽提交分配单调递增序号；pendingDrag 记住归属序号、设备与乐观预览坐标。
+// 只有归属当前最新拖拽的响应/失败才允许清空 pendingDrag 或回写工作区，
+// 防止旧请求晚到把界面排布回退到旧版本（见 Issue #26 审查 P1）。
+let dragRequestSeq = 0;
+
+function workspaceRevision(snapshot) {
+  return snapshot && snapshot.workspace ? Number(snapshot.workspace.rev ?? 0) : 0;
+}
+
+function isLatestDragRequest(requestId) {
+  return Boolean(state.pendingDrag) && state.pendingDrag.requestId === requestId;
+}
+
+export async function handleDragEnd(deviceKey, x, y, previewX, previewY) {
   const api = state.api;
+  const previewXy = Number.isFinite(previewX) && Number.isFinite(previewY) ? { x: previewX, y: previewY } : { x, y };
+  dragRequestSeq += 1;
+  const requestId = dragRequestSeq;
   if (!api) {
+    state.pendingDrag = null;
     if (state.canvas) state.canvas.setModel(state.model);
     return;
   }
   const device = state.model.devices.find((item) => item.key === deviceKey);
   const deviceName = device ? device.displayName : shortDeviceId(deviceKey);
-  if (state.snapshot && state.snapshot.workspace) {
-    const placements = (state.snapshot.workspace.placements || []).map((placement) =>
-      deviceIdHex(placement.device_id) === deviceKey ? { ...placement, x, y } : placement,
-    );
-    state.snapshot = { ...state.snapshot, workspace: { ...state.snapshot.workspace, placements } };
-    state.model = buildModel(state.snapshot);
-    if (state.canvas) state.canvas.setModel(state.model);
-  }
+  // 请求只携带原始目标 (x, y)，但等待后台确认期间画布继续显示已解析的乐观预览
+  // （含实时共享边），不把原始目标写进 snapshot 造成松手瞬间闪回重叠位置。
+  state.pendingDrag = { requestId, key: deviceKey, x: previewXy.x, y: previewXy.y };
+  if (state.canvas) state.canvas.setModel(state.model, { pendingPosition: state.pendingDrag });
   try {
     const workspace = await api.dragDevice(deviceKey, x, y);
+    const isLatest = isLatestDragRequest(requestId);
+    if (isLatest) state.pendingDrag = null;
+    const incomingRev = workspace && Number.isFinite(workspace.rev) ? workspace.rev : null;
+    const currentRev = workspaceRevision(state.snapshot);
+    // 过期响应（其后有更新的拖拽在途）或版本号低于/等于当前工作区时一律丢弃，
+    // 不回写旧排布，也不清掉更新拖拽的乐观预览。
+    if (!isLatest || (incomingRev !== null && incomingRev <= currentRev)) {
+      if (isLatest && state.canvas) state.canvas.setModel(state.model);
+      return;
+    }
     if (state.snapshot) {
       state.snapshot = { ...state.snapshot, workspace };
       state.model = buildModel(state.snapshot);
       renderAll();
+    } else if (state.canvas) {
+      state.canvas.setModel(state.model);
     }
     let edges = 0;
     for (const edge of state.model.sharedEdges) {
@@ -180,6 +205,11 @@ export async function handleDragEnd(deviceKey, x, y) {
       setStatus(`「${deviceName}」已贴靠：当前形成 ${edges} 条共享边，后台引擎已完成防重叠校验。`);
     }
   } catch (err) {
+    const isLatest = isLatestDragRequest(requestId);
+    // 旧请求失败绝不能清掉更新拖拽的 pendingDrag 预览，也不触发刷新去覆盖它。
+    if (!isLatest) return;
+    state.pendingDrag = null;
+    if (state.canvas) state.canvas.setModel(state.model);
     state.actions.handleError(err);
     await state.actions.refreshState();
   }
