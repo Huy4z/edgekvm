@@ -2,10 +2,9 @@ mod common;
 
 use common::*;
 use kvm_layout::{
-    Axis, CrossingError, CrossingPoint, compute_shared_edges, cross_edge, device_local_to_world, norm_pos_to_t,
-    screen_local_to_world, t_to_norm_pos, world_to_device_local, world_to_screen_local,
+    Axis, CrossingError, CrossingPoint, EdgeSide, ScreenKind, compute_shared_edges, cross_edge, device_local_to_world,
+    norm_pos_to_t, screen_local_to_world, t_to_norm_pos, world_to_device_local, world_to_screen_local,
 };
-use kvm_proto::{EdgeSide, ScreenKind};
 
 #[test]
 fn vertical_edge_maps_proportionally_with_inward_offset_both_ways() {

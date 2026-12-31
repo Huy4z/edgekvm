@@ -2,8 +2,10 @@
 
 use std::time::{Duration, Instant};
 
-use kvm_layout::WorkspaceLayout;
-use kvm_proto::{DeviceId, ScreenId, WireMember};
+use kvm_event::DeviceId;
+use kvm_layout::{ScreenId, WorkspaceLayout};
+
+use crate::message::GroupMember;
 
 /// 信任设备群快通道心跳间隔（1 秒）。
 pub const PING_INTERVAL: Duration = Duration::from_secs(1);
@@ -17,7 +19,7 @@ pub struct TrustedPeerGroup {
     /// 当前采用的全局排布。
     pub layout: WorkspaceLayout,
     /// 群成员（含撤销墓碑）。
-    pub members: Vec<WireMember>,
+    pub members: Vec<GroupMember>,
 }
 
 impl TrustedPeerGroup {

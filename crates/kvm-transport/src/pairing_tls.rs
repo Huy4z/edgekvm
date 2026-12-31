@@ -5,8 +5,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kvm_event::DeviceId;
 use kvm_proto::pairing::{PAIRING_HEADER_LEN, decode_header, decode_payload};
-use kvm_proto::{ALPN_PAIRING, DeviceId, PairingFrame};
+use kvm_proto::{ALPN_PAIRING, PairingFrame};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};

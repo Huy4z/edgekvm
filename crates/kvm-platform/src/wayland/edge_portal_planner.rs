@@ -5,7 +5,7 @@
 //! 单屏外轮廓共享边触发段（含端点坐标约定），并严格扣除同一设备屏幕之间的内接缝。
 
 use kvm_layout::{Axis, DisplayGroup, Screen};
-use kvm_proto::{EdgeSide, ScreenId};
+use kvm_layout::{EdgeSide, ScreenId};
 
 use crate::EdgePortalSegment;
 

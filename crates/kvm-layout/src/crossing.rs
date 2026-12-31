@@ -1,7 +1,9 @@
 //! 跨越共享边时的归一化落点换算、向屏内防回弹偏移与坐标互转。
 
-use kvm_proto::{DeviceId, EdgeSide, ScreenId};
+use kvm_event::DeviceId;
 use thiserror::Error;
+
+use crate::types::{EdgeSide, ScreenId};
 
 use crate::config::LayoutConfig;
 use crate::display_group::DisplayGroup;

@@ -2,11 +2,10 @@
 
 use std::time::{Duration, Instant};
 
-use kvm_core::{CoreAction, FocusMode, GrabMask, PeerGroupEngine};
+use kvm_core::{CoreAction, FocusMode, GrabMask, PeerGroupEngine, PeerMessage};
 use kvm_event::keycode::{BTN_LEFT, KEY_1, KEY_A, KEY_BACKSPACE, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTSHIFT};
-use kvm_event::{InputEvent, ScrollAxis};
-use kvm_layout::{DisplayGroup, Screen};
-use kvm_proto::{DeviceId, EdgeSide, Frame, ScreenId, ScreenKind};
+use kvm_event::{DeviceId, InputEvent, ScrollAxis};
+use kvm_layout::{DisplayGroup, EdgeSide, Screen, ScreenId, ScreenKind};
 
 fn dev(id: u8) -> DeviceId {
     DeviceId([id; 32])
@@ -53,9 +52,10 @@ fn click_mode_separates_pointer_and_focus_until_click() {
     assert_eq!(eng.grab_mask(), GrabMask { pointer: true, keyboard: false });
     assert!(acts.iter().any(|a| matches!(a, CoreAction::SetGrab(GrabMask { pointer: true, keyboard: false }))));
     assert!(
-        acts.iter().any(|a| matches!(a, CoreAction::Send { to, frame: Frame::PointerEnter { .. } } if *to == dev_b))
+        acts.iter()
+            .any(|a| matches!(a, CoreAction::Send { to, message: PeerMessage::PointerEnter { .. } } if *to == dev_b))
     );
-    assert!(!acts.iter().any(|a| matches!(a, CoreAction::Send { frame: Frame::FocusAcquire { .. }, .. })));
+    assert!(!acts.iter().any(|a| matches!(a, CoreAction::Send { message: PeerMessage::FocusAcquire { .. }, .. })));
 
     // Scroll routes to B (pointer screen).
     let scroll_acts = eng.on_local_input(
@@ -64,7 +64,7 @@ fn click_mode_separates_pointer_and_focus_until_click() {
     );
     assert!(scroll_acts.iter().any(|a| matches!(
         a,
-        CoreAction::Send { to, frame: Frame::Input { event: InputEvent::MouseScroll { value: -3, .. }, .. } }
+        CoreAction::Send { to, message: PeerMessage::Input { event: InputEvent::MouseScroll { value: -3, .. }, .. } }
         if *to == dev_b
     )));
 
@@ -82,7 +82,7 @@ fn click_mode_separates_pointer_and_focus_until_click() {
     assert!(
         click_acts
             .iter()
-            .any(|a| matches!(a, CoreAction::Send { to, frame: Frame::FocusAcquire { .. } } if *to == dev_b))
+            .any(|a| matches!(a, CoreAction::Send { to, message: PeerMessage::FocusAcquire { .. } } if *to == dev_b))
     );
     assert!(click_acts.iter().any(|a| matches!(a, CoreAction::SetGrab(GrabMask { pointer: true, keyboard: true }))));
 
@@ -90,7 +90,7 @@ fn click_mode_separates_pointer_and_focus_until_click() {
     let kbd_b = eng.on_local_input(InputEvent::Key { code: KEY_A, pressed: true }, t0 + Duration::from_millis(40));
     assert!(kbd_b.iter().any(|a| matches!(
         a,
-        CoreAction::Send { to, frame: Frame::Input { event: InputEvent::Key { code: KEY_A, pressed: true }, .. } }
+        CoreAction::Send { to, message: PeerMessage::Input { event: InputEvent::Key { code: KEY_A, pressed: true }, .. } }
         if *to == dev_b
     )));
 }
@@ -107,10 +107,12 @@ fn follow_mode_moves_pointer_and_focus_together_on_crossing() {
     assert_eq!(eng.routing().focused_device, dev_b);
     assert_eq!(eng.grab_mask(), GrabMask { pointer: true, keyboard: true });
     assert!(
-        acts.iter().any(|a| matches!(a, CoreAction::Send { to, frame: Frame::PointerEnter { .. } } if *to == dev_b))
+        acts.iter()
+            .any(|a| matches!(a, CoreAction::Send { to, message: PeerMessage::PointerEnter { .. } } if *to == dev_b))
     );
     assert!(
-        acts.iter().any(|a| matches!(a, CoreAction::Send { to, frame: Frame::FocusAcquire { .. } } if *to == dev_b))
+        acts.iter()
+            .any(|a| matches!(a, CoreAction::Send { to, message: PeerMessage::FocusAcquire { .. } } if *to == dev_b))
     );
 }
 
@@ -133,9 +135,10 @@ fn shortcut_switch_works_on_floating_device_and_respects_shortcut_move_cursor() 
     assert_eq!(eng.routing().pointer_device, dev_a);
     assert_eq!(eng.grab_mask(), GrabMask { pointer: false, keyboard: true });
     assert!(
-        acts.iter().any(|a| matches!(a, CoreAction::Send { to, frame: Frame::FocusAcquire { .. } } if *to == dev_c))
+        acts.iter()
+            .any(|a| matches!(a, CoreAction::Send { to, message: PeerMessage::FocusAcquire { .. } } if *to == dev_c))
     );
-    assert!(!acts.iter().any(|a| matches!(a, CoreAction::Send { frame: Frame::PointerEnter { .. }, .. })));
+    assert!(!acts.iter().any(|a| matches!(a, CoreAction::Send { message: PeerMessage::PointerEnter { .. }, .. })));
 
     // shortcut_move_cursor = true: moves BOTH focus and pointer to target primary screen center!
     eng.set_shortcut_move_cursor(true);
@@ -145,7 +148,9 @@ fn shortcut_switch_works_on_floating_device_and_respects_shortcut_move_cursor() 
     assert_eq!(eng.routing().pointer_xy, (3400, 2300));
     assert_eq!(eng.grab_mask(), GrabMask { pointer: true, keyboard: true });
     assert!(
-        acts2.iter().any(|a| matches!(a, CoreAction::Send { to, frame: Frame::PointerEnter { .. } } if *to == dev_c))
+        acts2
+            .iter()
+            .any(|a| matches!(a, CoreAction::Send { to, message: PeerMessage::PointerEnter { .. } } if *to == dev_c))
     );
 }
 
@@ -186,7 +191,7 @@ fn focus_lock_and_edge_buffer_control_shared_edge_crossing() {
     assert!(
         cross_acts
             .iter()
-            .any(|a| matches!(a, CoreAction::Send { to, frame: Frame::PointerEnter { .. } } if *to == dev_b))
+            .any(|a| matches!(a, CoreAction::Send { to, message: PeerMessage::PointerEnter { .. } } if *to == dev_b))
     );
 }
 
@@ -219,7 +224,7 @@ fn channel_crossing_gating_isolates_mouse_buttons_from_keyboard_keys() {
     assert!(
         rel_acts
             .iter()
-            .any(|a| matches!(a, CoreAction::Send { to, frame: Frame::FocusAcquire { .. } } if *to == dev_b))
+            .any(|a| matches!(a, CoreAction::Send { to, message: PeerMessage::FocusAcquire { .. } } if *to == dev_b))
     );
 }
 
@@ -254,23 +259,23 @@ fn escape_hotkey_immediately_returns_control_ungrabs_and_releases_keys() {
     assert!(
         esc_acts
             .iter()
-            .any(|a| matches!(a, CoreAction::Send { to, frame: Frame::PointerLeave { .. } } if *to == dev_b))
+            .any(|a| matches!(a, CoreAction::Send { to, message: PeerMessage::PointerLeave { .. } } if *to == dev_b))
     );
     assert!(
         esc_acts
             .iter()
-            .any(|a| matches!(a, CoreAction::Send { to, frame: Frame::FocusRelease { .. } } if *to == dev_b))
+            .any(|a| matches!(a, CoreAction::Send { to, message: PeerMessage::FocusRelease { .. } } if *to == dev_b))
     );
     assert!(esc_acts.iter().any(|a| matches!(
         a,
-        CoreAction::Send { to, frame: Frame::Input { event: InputEvent::Key { code: KEY_A, pressed: false }, .. } }
+        CoreAction::Send { to, message: PeerMessage::Input { event: InputEvent::Key { code: KEY_A, pressed: false }, .. } }
         if *to == dev_b
     )));
     assert!(esc_acts.iter().any(|a| matches!(
         a,
         CoreAction::Send {
             to,
-            frame: Frame::Input { event: InputEvent::MouseButton { button: BTN_LEFT, pressed: false }, .. }
+            message: PeerMessage::Input { event: InputEvent::MouseButton { button: BTN_LEFT, pressed: false }, .. }
         }
         if *to == dev_b
     )));
@@ -294,15 +299,15 @@ fn left_alt_digit_shortcut_switches_focus_and_suppresses_key_forwarding() {
     assert!(
         down_acts
             .iter()
-            .any(|a| matches!(a, CoreAction::Send { to, frame: Frame::FocusAcquire { .. } } if *to == dev_b))
+            .any(|a| matches!(a, CoreAction::Send { to, message: PeerMessage::FocusAcquire { .. } } if *to == dev_b))
     );
-    assert!(!down_acts.iter().any(|a| matches!(a, CoreAction::Send { frame: Frame::Input { .. }, .. })));
+    assert!(!down_acts.iter().any(|a| matches!(a, CoreAction::Send { message: PeerMessage::Input { .. }, .. })));
 
     let up_acts = eng.on_local_input(InputEvent::Key { code: key_2, pressed: false }, t0 + Duration::from_millis(10));
-    assert!(!up_acts.iter().any(|a| matches!(a, CoreAction::Send { frame: Frame::Input { .. }, .. })));
+    assert!(!up_acts.iter().any(|a| matches!(a, CoreAction::Send { message: PeerMessage::Input { .. }, .. })));
     let alt_up =
         eng.on_local_input(InputEvent::Key { code: KEY_LEFTALT, pressed: false }, t0 + Duration::from_millis(15));
-    assert!(!alt_up.iter().any(|a| matches!(a, CoreAction::Send { frame: Frame::Input { .. }, .. })));
+    assert!(!alt_up.iter().any(|a| matches!(a, CoreAction::Send { message: PeerMessage::Input { .. }, .. })));
 
     // Ctrl + LeftAlt + 1 must NOT trigger shortcut (modifier conflict), instead forwards normally.
     let _ = eng.on_local_input(InputEvent::Key { code: KEY_LEFTCTRL, pressed: true }, t0 + Duration::from_millis(20));
@@ -311,7 +316,7 @@ fn left_alt_digit_shortcut_switches_focus_and_suppresses_key_forwarding() {
     assert_eq!(eng.routing().focused_device, dev_b);
     assert!(ctrl_alt_1.iter().any(|a| matches!(
         a,
-        CoreAction::Send { frame: Frame::Input { event: InputEvent::Key { code, pressed: true }, .. }, .. } if *code == KEY_1
+        CoreAction::Send { message: PeerMessage::Input { event: InputEvent::Key { code, pressed: true }, .. }, .. } if *code == KEY_1
     )));
     let _ = eng.on_local_input(InputEvent::Key { code: KEY_1, pressed: false }, t0 + Duration::from_millis(23));
     let _ = eng.on_local_input(InputEvent::Key { code: KEY_LEFTALT, pressed: false }, t0 + Duration::from_millis(24));
@@ -323,13 +328,13 @@ fn left_alt_digit_shortcut_switches_focus_and_suppresses_key_forwarding() {
     assert_eq!(eng.routing().focused_device, dev_a);
     assert!(back_acts.iter().any(|a| matches!(
         a,
-        CoreAction::Send { to, frame: Frame::Input { event: InputEvent::Key { code, pressed: false }, .. } }
+        CoreAction::Send { to, message: PeerMessage::Input { event: InputEvent::Key { code, pressed: false }, .. } }
         if *to == dev_b && *code == KEY_LEFTALT
     )));
     assert!(
         back_acts
             .iter()
-            .any(|a| matches!(a, CoreAction::Send { to, frame: Frame::FocusRelease { .. } } if *to == dev_b))
+            .any(|a| matches!(a, CoreAction::Send { to, message: PeerMessage::FocusRelease { .. } } if *to == dev_b))
     );
 }
 
@@ -368,5 +373,8 @@ fn platform_edge_crossed_honors_edge_buffer_double_push_and_timeout() {
         t0 + Duration::from_millis(750),
     );
     assert_eq!(eng.routing().pointer_device, dev_b);
-    assert!(a3.iter().any(|a| matches!(a, CoreAction::Send { to, frame: Frame::PointerEnter { .. } } if *to == dev_b)));
+    assert!(
+        a3.iter()
+            .any(|a| matches!(a, CoreAction::Send { to, message: PeerMessage::PointerEnter { .. } } if *to == dev_b))
+    );
 }

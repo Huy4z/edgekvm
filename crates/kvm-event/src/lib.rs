@@ -6,7 +6,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod device;
 pub mod keycode;
+
+pub use device::{DeviceId, OsKind};
 
 /// 滚轮方向。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

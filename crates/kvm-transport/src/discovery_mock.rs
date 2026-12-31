@@ -67,7 +67,7 @@ pub struct MockDiscovery {
 }
 
 impl MockDiscovery {
-    pub fn device_id(&self) -> kvm_proto::DeviceId {
+    pub fn device_id(&self) -> kvm_event::DeviceId {
         self.state.config.device_id
     }
 

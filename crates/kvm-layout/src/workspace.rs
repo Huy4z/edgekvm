@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use kvm_proto::{DeviceId, WireGroupPlacement};
+use kvm_event::DeviceId;
 
 use crate::config::LayoutConfig;
 use crate::display_group::DisplayGroup;
@@ -17,18 +17,6 @@ pub struct GroupPlacement {
     pub y: i32,
 }
 
-impl From<WireGroupPlacement> for GroupPlacement {
-    fn from(p: WireGroupPlacement) -> Self {
-        Self { device_id: p.device_id, x: p.x, y: p.y }
-    }
-}
-
-impl From<GroupPlacement> for WireGroupPlacement {
-    fn from(p: GroupPlacement) -> Self {
-        Self { device_id: p.device_id, x: p.x, y: p.y }
-    }
-}
-
 /// 带递增版本号和作者的全局排布快照。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceLayout {
@@ -40,16 +28,6 @@ pub struct WorkspaceLayout {
 impl WorkspaceLayout {
     pub fn new(rev: u64, author_id: DeviceId) -> Self {
         Self { rev, author_id, placements: Vec::new() }
-    }
-
-    /// 从线缆快照转换。
-    pub fn from_wire(rev: u64, author_id: DeviceId, placements: impl IntoIterator<Item = WireGroupPlacement>) -> Self {
-        Self { rev, author_id, placements: placements.into_iter().map(GroupPlacement::from).collect() }
-    }
-
-    /// 转成线缆快照中的摆位列表。
-    pub fn to_wire(&self) -> Vec<WireGroupPlacement> {
-        self.placements.iter().cloned().map(WireGroupPlacement::from).collect()
     }
 
     pub fn placement(&self, device_id: &DeviceId) -> Option<&GroupPlacement> {

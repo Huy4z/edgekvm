@@ -1,8 +1,10 @@
 //! 慢通道编解码与文本剪贴板流式组装器测试。
 
+use kvm_core::ClipboardRejectReason;
+use kvm_event::DeviceId;
 use kvm_proto::{
-    ClipboardRejectReason, ClipboardStreamAssembler, ClipboardStreamError, ClipboardText, DEFAULT_CLIPBOARD_MAX_BYTES,
-    DeviceId, MAX_SLOW_CHUNK_LEN, ProtoError, SlowFrame, decode, slow,
+    ClipboardStreamAssembler, ClipboardStreamError, ClipboardText, DEFAULT_CLIPBOARD_MAX_BYTES, MAX_SLOW_CHUNK_LEN,
+    ProtoError, SlowFrame, decode, slow,
 };
 use sha2::{Digest, Sha256};
 

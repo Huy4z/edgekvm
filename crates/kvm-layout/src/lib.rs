@@ -13,6 +13,7 @@ pub mod edges;
 pub mod error;
 pub mod hotplug;
 pub mod overlap;
+pub mod types;
 pub mod workspace;
 
 pub use config::LayoutConfig;
@@ -29,33 +30,14 @@ pub use edges::{
 pub use error::LayoutError;
 pub use hotplug::{HotplugResult, OnlineResult};
 pub use overlap::{OverlapResolution, resolve_overlap_position};
+pub use types::{EdgeSide, ScreenId, ScreenKind};
 pub use workspace::{GroupPlacement, Workspace, WorkspaceLayout};
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use kvm_proto::{DeviceId, ScreenId, ScreenKind, WireDisplayGroup, WireScreen};
+    use kvm_event::DeviceId;
 
-    #[test]
-    fn display_group_roundtrips_through_wire_dto() {
-        let wire = WireDisplayGroup {
-            device_id: DeviceId([7; 32]),
-            display_rev: 3,
-            online: true,
-            primary: ScreenId::from("main"),
-            screens: vec![WireScreen {
-                id: ScreenId::from("main"),
-                x: 0,
-                y: 0,
-                w: 1920,
-                h: 1080,
-                scale_milli: 1500,
-                kind: ScreenKind::External,
-            }],
-        };
-        let group = DisplayGroup::from(wire.clone());
-        assert_eq!(WireDisplayGroup::from(group), wire);
-    }
+    use super::*;
 
     #[test]
     fn workspace_layout_tracks_revision_and_author() {

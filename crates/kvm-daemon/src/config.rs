@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use kvm_core::{DEFAULT_EDGE_BUFFER_THRESHOLD, FocusMode, LocalSwitches};
-use kvm_layout::{DisplayGroup, LayoutConfig, Workspace, WorkspaceLayout};
-use kvm_proto::{DEFAULT_CLIPBOARD_MAX_BYTES, DeviceId, OsKind, WireDisplayGroup, WireGroupPlacement};
+use kvm_core::{DEFAULT_CLIPBOARD_MAX_BYTES, DEFAULT_EDGE_BUFFER_THRESHOLD, FocusMode, LocalSwitches};
+use kvm_event::{DeviceId, OsKind};
+use kvm_layout::{DisplayGroup, GroupPlacement, LayoutConfig, Workspace, WorkspaceLayout};
+use kvm_proto::WireDisplayGroup;
 use kvm_transport::{Fingerprint, PairingConfig, PeerPoolConfig};
 use serde::{Deserialize, Serialize};
 
@@ -204,18 +205,14 @@ impl SavedWorkspaceLayout {
 
         // 若保存的快照合法且版本更新，整体套用其版本号与摆位
         if let Ok(author_id) = device_id_from_hex(&self.author_id) {
-            let wire_placements: Vec<WireGroupPlacement> = self
+            let placements: Vec<GroupPlacement> = self
                 .placements
                 .iter()
                 .filter_map(|p| {
-                    device_id_from_hex(&p.device_id).ok().map(|device_id| WireGroupPlacement {
-                        device_id,
-                        x: p.x,
-                        y: p.y,
-                    })
+                    device_id_from_hex(&p.device_id).ok().map(|device_id| GroupPlacement { device_id, x: p.x, y: p.y })
                 })
                 .collect();
-            let candidate = WorkspaceLayout::from_wire(self.rev, author_id, wire_placements);
+            let candidate = WorkspaceLayout { rev: self.rev, author_id, placements };
             let _ = ws.apply_snapshot(&candidate);
         }
 
@@ -327,8 +324,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kvm_layout::Screen;
-    use kvm_proto::{ScreenId, ScreenKind};
+    use kvm_layout::{Screen, ScreenId, ScreenKind};
 
     fn temp_dir(tag: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);

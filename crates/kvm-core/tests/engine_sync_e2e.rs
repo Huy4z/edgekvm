@@ -1,8 +1,11 @@
 use std::time::{Duration, Instant};
 
-use kvm_core::{CoreAction, LocalClipboardOutcome, LocalSwitches, PeerDisconnectReason, PeerGroupEngine};
-use kvm_layout::{DisplayGroup, Screen};
-use kvm_proto::{DeviceId, Frame, ScreenId, ScreenKind};
+use kvm_core::{
+    CoreAction, HEARTBEAT_TIMEOUT, LocalClipboardOutcome, LocalSwitches, PeerDisconnectReason, PeerGroupEngine,
+    PeerMessage,
+};
+use kvm_event::DeviceId;
+use kvm_layout::{DisplayGroup, Screen, ScreenId, ScreenKind};
 
 fn dev(id: u8) -> DeviceId {
     DeviceId([id; 32])
@@ -40,15 +43,15 @@ fn engine_membership_pending_approval_and_tombstone_enforcement() {
 
     // A pairs with C and sends MembershipSync to B.
     let sync_acts = eng_a.pair_device(dev_c, "C", vec![]);
-    let sync_frame = sync_acts
+    let sync_msg = sync_acts
         .into_iter()
         .find_map(|a| match a {
-            CoreAction::Send { to, frame } if to == dev_b => Some(frame),
+            CoreAction::Send { to, message } if to == dev_b => Some(message),
             _ => None,
         })
         .expect("A must send MembershipSync to B");
 
-    let b_acts = eng_b.on_frame(dev_a, sync_frame, t0 + Duration::from_millis(5));
+    let b_acts = eng_b.on_message(dev_a, sync_msg, t0 + Duration::from_millis(5));
     assert!(b_acts.iter().any(|a| matches!(a, CoreAction::PendingPeerApproval(m) if m.device_id == dev_c)));
 
     // C connecting to B before approval is rejected with PendingApproval!
@@ -96,24 +99,24 @@ fn engine_clipboard_end_to_end_fetch_and_zero_loop() {
     let offer = acts
         .into_iter()
         .find_map(|a| match a {
-            CoreAction::Send { to, frame } if to == dev_b => Some(frame),
+            CoreAction::Send { to, message } if to == dev_b => Some(message),
             _ => None,
         })
         .expect("offer to B");
 
     // 2. B receives offer and fetches on demand.
-    let _ = eng_b.on_frame(dev_a, offer, t0);
+    let _ = eng_b.on_message(dev_a, offer, t0);
     let fetch_acts = eng_b.request_clipboard_fetch();
-    let fetch_frame = fetch_acts
+    let fetch_msg = fetch_acts
         .into_iter()
         .find_map(|a| match a {
-            CoreAction::Send { to, frame } if to == dev_a => Some(frame),
+            CoreAction::Send { to, message } if to == dev_a => Some(message),
             _ => None,
         })
         .expect("fetch to A");
 
     // 3. A serves clipboard fetch.
-    let serve = eng_a.on_frame(dev_b, fetch_frame, t0);
+    let serve = eng_a.on_message(dev_b, fetch_msg, t0);
     assert_eq!(serve, vec![CoreAction::ServeClipboard { to: dev_b, rev: meta.rev }]);
 
     // 4. B receives slow-channel text body and applies locally.
@@ -159,14 +162,73 @@ fn engine_layout_snapshot_forwards_once_and_notifies_concurrent_conflict() {
     let snap_b = b_acts
         .into_iter()
         .find_map(|a| match a {
-            CoreAction::Send { to, frame: f @ Frame::LayoutSnapshot { .. } } if to == dev_a => Some(f),
+            CoreAction::Send { to, message: m @ PeerMessage::LayoutSnapshot(_) } if to == dev_a => Some(m),
             _ => None,
         })
         .expect("B snapshot");
 
     // A receives B's winning snapshot -> emits LayoutConflict AND forwards once to C (NOT back to B)!
-    let a_acts = eng_a.on_frame(dev_b, snap_b.clone(), t0);
+    let a_acts = eng_a.on_message(dev_b, snap_b.clone(), t0);
     assert!(a_acts.iter().any(|a| matches!(a, CoreAction::LayoutConflict(n) if n.remote_author == dev_b)));
-    assert!(a_acts.iter().any(|a| matches!(a, CoreAction::Send { to, frame } if *to == dev_c && *frame == snap_b)));
+    assert!(a_acts.iter().any(|a| matches!(a, CoreAction::Send { to, message } if *to == dev_c && *message == snap_b)));
     assert!(!a_acts.iter().any(|a| matches!(a, CoreAction::Send { to, .. } if *to == dev_b)));
+}
+
+#[test]
+fn unsupported_message_enforces_revoked_pending_gates_and_refreshes_heartbeat() {
+    let t0 = Instant::now();
+    let dev_a = dev(1);
+    let dev_b = dev(2);
+    let dev_c = dev(3);
+
+    let mut eng_a = PeerGroupEngine::new(dev_a, "A", single_group(1, "a", 1000, 800), t0);
+    let mut eng_b = PeerGroupEngine::new(dev_b, "B", single_group(2, "b", 1000, 800), t0);
+
+    eng_a.pair_device(dev_b, "B", vec![]);
+    eng_b.pair_device(dev_a, "A", vec![]);
+    let _ = eng_a.on_peer_connected(dev_b, t0);
+    let _ = eng_b.on_peer_connected(dev_a, t0);
+
+    // 1. Connected peer sending an unsupported/legacy message refreshes last_rx so heartbeat stays alive.
+    let refresh_at = t0 + HEARTBEAT_TIMEOUT - Duration::from_millis(500);
+    assert!(eng_a.on_unsupported_message(dev_b, refresh_at).is_empty());
+
+    let after_initial_window = t0 + HEARTBEAT_TIMEOUT + Duration::from_millis(100);
+    let tick_alive = eng_a.on_tick(after_initial_window);
+    assert!(
+        !tick_alive.iter().any(|a| matches!(a, CoreAction::DisconnectPeer { peer, .. } if *peer == dev_b)),
+        "unsupported message must refresh peer liveness"
+    );
+    assert!(eng_a.is_peer_connected(&dev_b));
+
+    // Past HEARTBEAT_TIMEOUT since the unsupported message, peer times out as expected.
+    let tick_expired = eng_a.on_tick(refresh_at + HEARTBEAT_TIMEOUT + Duration::from_millis(1));
+    assert!(tick_expired.iter().any(|a| matches!(
+        a,
+        CoreAction::DisconnectPeer { peer, reason: PeerDisconnectReason::HeartbeatTimeout } if *peer == dev_b
+    )));
+
+    // 2. Pending-approval peer sending an unsupported message is disconnected with PendingApproval.
+    let _ = eng_a.set_switches(LocalSwitches { allow_peer_introduced_join: false, ..Default::default() }, t0);
+    let _ = eng_a.on_peer_connected(dev_b, t0);
+    let sync_acts = eng_b.pair_device(dev_c, "C", vec![]);
+    let sync_msg = sync_acts
+        .into_iter()
+        .find_map(|a| match a {
+            CoreAction::Send { to, message } if to == dev_a => Some(message),
+            _ => None,
+        })
+        .expect("B must send MembershipSync for C");
+    let _ = eng_a.on_message(dev_b, sync_msg, t0);
+    assert_eq!(
+        eng_a.on_unsupported_message(dev_c, t0),
+        vec![CoreAction::DisconnectPeer { peer: dev_c, reason: PeerDisconnectReason::PendingApproval }]
+    );
+
+    // 3. Revoked peer sending an unsupported message is disconnected with Revoked.
+    let _ = eng_a.remove_device(dev_b, t0);
+    assert_eq!(
+        eng_a.on_unsupported_message(dev_b, t0),
+        vec![CoreAction::DisconnectPeer { peer: dev_b, reason: PeerDisconnectReason::Revoked }]
+    );
 }

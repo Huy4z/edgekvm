@@ -1,10 +1,10 @@
 //! 鼠标所在屏与焦点屏幕的正交路由状态、共享边穿越检测与入口落点换算。
 
-use kvm_event::InputEvent;
+use kvm_event::{DeviceId, InputEvent};
 use kvm_layout::{
-    Axis, CrossingPoint, DisplayGroup, EdgeCrossing, Rect, SharedEdge, Workspace, norm_pos_to_t, screen_local_to_world,
+    Axis, CrossingPoint, DisplayGroup, EdgeCrossing, EdgeSide, Rect, ScreenId, SharedEdge, Workspace, norm_pos_to_t,
+    screen_local_to_world,
 };
-use kvm_proto::{DeviceId, EdgeSide, ScreenId};
 
 use serde::{Deserialize, Serialize};
 

@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use kvm_event::InputEvent;
-use kvm_proto::{EdgeSide, ScreenId};
+use kvm_layout::{EdgeSide, ScreenId};
 use tokio::sync::mpsc;
 
 use crate::{CaptureCapabilities, CaptureEvent, EdgeInputCapture, EdgePortalSegment, GrabMask, PlatformError};
