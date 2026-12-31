@@ -27,3 +27,4 @@ if-addrs = "0.16"
 [dev-dependencies]
 kvm-event.workspace = true
 kvm-transport = { path = ".", features = ["test-utils"] }
+tracing-subscriber.workspace = true

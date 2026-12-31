@@ -4,6 +4,11 @@
 //! enforcing `max_clipboard_bytes` at `DataStart` and on every chunk. Oversized
 //! streams are rejected immediately, buffers are cleared, and a `DataReject` is
 //! sent back without ever touching the fast-control stream.
+//!
+//! Both the outbound command queue and the inbound event queue are bounded. When the
+//! event queue is full the reader stops consuming this slow link (closing the event
+//! stream so `next_event()` ends instead of hanging) and logs a warning; the fast
+//! control channel is never affected.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -23,6 +28,9 @@ use tracing::{debug, warn};
 use crate::{SendError, TransportError};
 
 pub const DEFAULT_SLOW_SEND_QUEUE: usize = 64;
+/// 慢通道完成/拒绝/错误通知队列上限（`SlowEvent`）。
+/// 满时按有界背压策略丢弃该通知并记录告警，绝不阻塞读取任务或无限堆积大块剪贴板文本。
+pub const DEFAULT_SLOW_EVENTS_QUEUE: usize = 8;
 pub const DEFAULT_CLIPBOARD_CHUNK_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone)]
@@ -30,6 +38,7 @@ pub struct SlowLinkConfig {
     pub max_clipboard_bytes: usize,
     pub send_queue: usize,
     pub chunk_bytes: usize,
+    pub events_queue: usize,
 }
 
 impl Default for SlowLinkConfig {
@@ -38,6 +47,7 @@ impl Default for SlowLinkConfig {
             max_clipboard_bytes: DEFAULT_CLIPBOARD_MAX_BYTES,
             send_queue: DEFAULT_SLOW_SEND_QUEUE,
             chunk_bytes: DEFAULT_CLIPBOARD_CHUNK_BYTES,
+            events_queue: DEFAULT_SLOW_EVENTS_QUEUE,
         }
     }
 }
@@ -79,7 +89,7 @@ pub struct SlowLink {
     peer_id: DeviceId,
     peer_addr: SocketAddr,
     out_tx: mpsc::Sender<SlowCommand>,
-    events_rx: mpsc::UnboundedReceiver<SlowEvent>,
+    events_rx: mpsc::Receiver<SlowEvent>,
     buffered: Arc<AtomicUsize>,
     chunk_bytes: usize,
     _guard: Arc<TaskGuard>,
@@ -92,7 +102,8 @@ impl SlowLink {
     {
         let (mut reader, mut writer) = tokio::io::split(stream);
         let (out_tx, mut out_rx) = mpsc::channel::<SlowCommand>(config.send_queue.max(1));
-        let (events_tx, events_rx) = mpsc::unbounded_channel::<SlowEvent>();
+        let events_cap = config.events_queue.clamp(1, crate::peer_pool::MAX_QUEUE_CAPACITY);
+        let (events_tx, events_rx) = mpsc::channel::<SlowEvent>(events_cap);
         let buffered = Arc::new(AtomicUsize::new(0));
         let reply_tx = out_tx.clone();
         let reader_buffered = buffered.clone();
@@ -128,13 +139,17 @@ impl SlowLink {
                 };
                 match frame {
                     SlowFrame::DataReject { rev, reason } => {
-                        let _ = events_tx.send(SlowEvent::Rejected { rev, reason });
+                        if !push_event(&events_tx, SlowEvent::Rejected { rev, reason }, peer_addr) {
+                            return;
+                        }
                     }
                     SlowFrame::DataStart { rev, owner, total_len, sha256 } => {
                         rejecting_rev = None;
                         let result = assembler.push(SlowFrame::DataStart { rev, owner, total_len, sha256 });
                         reader_buffered.store(assembler.buffered_len(), Ordering::Relaxed);
-                        report_result(rev, result, &reply_tx, &events_tx, &mut rejecting_rev);
+                        if !report_result(rev, result, &reply_tx, &events_tx, &mut rejecting_rev, peer_addr) {
+                            return;
+                        }
                     }
                     SlowFrame::DataChunk { rev, seq, data } => {
                         if rejecting_rev == Some(rev) {
@@ -142,7 +157,9 @@ impl SlowLink {
                         }
                         let result = assembler.push(SlowFrame::DataChunk { rev, seq, data });
                         reader_buffered.store(assembler.buffered_len(), Ordering::Relaxed);
-                        report_result(rev, result, &reply_tx, &events_tx, &mut rejecting_rev);
+                        if !report_result(rev, result, &reply_tx, &events_tx, &mut rejecting_rev, peer_addr) {
+                            return;
+                        }
                     }
                     SlowFrame::DataEnd { rev } => {
                         if rejecting_rev == Some(rev) {
@@ -151,7 +168,9 @@ impl SlowLink {
                         }
                         let result = assembler.push(SlowFrame::DataEnd { rev });
                         reader_buffered.store(assembler.buffered_len(), Ordering::Relaxed);
-                        report_result(rev, result, &reply_tx, &events_tx, &mut rejecting_rev);
+                        if !report_result(rev, result, &reply_tx, &events_tx, &mut rejecting_rev, peer_addr) {
+                            return;
+                        }
                     }
                 }
             }
@@ -254,25 +273,38 @@ impl SlowLink {
     pub fn close(self) {}
 }
 
+/// 尝试投递一条慢通道事件；返回 `false` 表示事件队列已满，调用方必须关闭本慢通道。
+fn push_event(events_tx: &mpsc::Sender<SlowEvent>, event: SlowEvent, peer_addr: SocketAddr) -> bool {
+    match events_tx.try_send(event) {
+        Ok(()) => true,
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            warn!(%peer_addr, "slow event queue full; closing slow channel due to backpressure");
+            false
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            debug!(%peer_addr, "slow event consumer is gone; closing slow channel");
+            false
+        }
+    }
+}
+
+/// 返回 `false` 表示事件队列已满导致慢通道必须关闭。
 fn report_result(
     rev: u64,
     result: Result<Option<ClipboardText>, ClipboardStreamError>,
     reply_tx: &mpsc::Sender<SlowCommand>,
-    events_tx: &mpsc::UnboundedSender<SlowEvent>,
+    events_tx: &mpsc::Sender<SlowEvent>,
     rejecting_rev: &mut Option<u64>,
-) {
+    peer_addr: SocketAddr,
+) -> bool {
     match result {
-        Ok(Some(text)) => {
-            let _ = events_tx.send(SlowEvent::Completed(text));
-        }
-        Ok(None) => {}
+        Ok(Some(text)) => push_event(events_tx, SlowEvent::Completed(text), peer_addr),
+        Ok(None) => true,
         Err(ClipboardStreamError::Rejected(reason)) => {
             let _ = reply_tx.try_send(SlowCommand::Frame(SlowFrame::DataReject { rev, reason }));
             *rejecting_rev = Some(rev);
-            let _ = events_tx.send(SlowEvent::Rejected { rev, reason });
+            push_event(events_tx, SlowEvent::Rejected { rev, reason }, peer_addr)
         }
-        Err(other) => {
-            let _ = events_tx.send(SlowEvent::Error(other));
-        }
+        Err(other) => push_event(events_tx, SlowEvent::Error(other), peer_addr),
     }
 }

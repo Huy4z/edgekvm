@@ -1,9 +1,17 @@
 //! Single-port TCP + TLS 1.3 listener with ALPN and role-prefix isolation.
 //!
 //! One listener accepts both `edgekvm-pair/1` pairing connections and strict
-//! `edgekvm/1` business connections. Pairing connections are handed off as a
-//! separate variant and never become fast/slow data streams. Business streams
-//! carry a one-byte [`ChannelRole`] prefix immediately after the TLS handshake.
+//! `edgekvm/1` business connections on the same port. Pairing connections are handed
+//! off as [`PairingTransport`] through [`TransportListener::accept_pairing`] and never
+//! become fast/slow data streams; business streams carry a one-byte [`ChannelRole`]
+//! prefix immediately after the TLS handshake and are delivered through
+//! [`TransportListener::accept`].
+//!
+//! Both accepted handshakes and outbound dials share one global concurrent-handshake
+//! cap ([`MAX_CONCURRENT_HANDSHAKES`]); a peer opening many slow connections cannot
+//! starve legitimate handshakes in either direction. Completed connections are queued
+//! in bounded channels; when the consumer is slow the overflow is dropped with a
+//! warning instead of unbounded buffering.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -15,14 +23,16 @@ use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tokio::time::timeout_at;
-use tokio_rustls::client::TlsStream;
+use tokio_rustls::client::TlsStream as ClientTlsStream;
+use tokio_rustls::server::TlsStream as ServerTlsStream;
 use tokio_rustls::{LazyConfigAcceptor, TlsConnector};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::pairing_tls::{PairingConnection, PairingTlsSetup};
 use crate::tls::{business_dialer_config, business_listener_config, classify_handshake_error};
 use crate::transport_trait::{
-    AcceptedTransport, BoxFuture, PeerTransport, TransportBackend, TransportContext, TransportListener, TrustedSet,
+    AcceptedPairing, AcceptedTransport, BoxFuture, PeerTransport, TransportBackend, TransportContext,
+    TransportListener, TrustedSet,
 };
 use crate::{Fingerprint, Identity, TransportError};
 
@@ -30,7 +40,32 @@ use crate::{Fingerprint, Identity, TransportError};
 /// It lets the dialing side observe certificate acceptance by the listening side
 /// instead of racing TLS 1.3's post-handshake alert delivery.
 const ROLE_ACK: u8 = 0xA5;
-const MAX_CONCURRENT_HANDSHAKES: usize = 64;
+/// Global cap on concurrent in-flight TLS handshakes per backend (accept + dial).
+pub const MAX_CONCURRENT_HANDSHAKES: usize = 64;
+/// 并发握手完成后待上层取走的已分类连接队列上限。
+/// 队列满时立即丢弃刚到达的连接并记录告警，避免监听端在消费端变慢时无限堆积 TLS 流与内存。
+pub const MAX_PENDING_ACCEPTED: usize = 256;
+/// 并发握手完成后待上层取走的已接受配对连接队列上限。
+pub const MAX_PENDING_PAIRING: usize = 64;
+
+/// 每个后端实例共享的握手并发闸门：监听接受与主动拨号共用同一上限，
+/// 慢速对端无法单方向饿死合法握手。
+#[derive(Debug, Clone)]
+struct BackendLimits {
+    handshakes: Arc<Semaphore>,
+    max_pending_accepted: usize,
+    max_pending_pairing: usize,
+}
+
+impl Default for BackendLimits {
+    fn default() -> Self {
+        Self {
+            handshakes: Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES)),
+            max_pending_accepted: MAX_PENDING_ACCEPTED,
+            max_pending_pairing: MAX_PENDING_PAIRING,
+        }
+    }
+}
 
 /// Single-port listener dispatching pairing and business channels.
 pub struct PeerListener {
@@ -39,6 +74,12 @@ pub struct PeerListener {
     pairing: Arc<rustls::ServerConfig>,
     trusted: TrustedSet,
     handshake_timeout: Duration,
+}
+
+/// Result of classifying an ALPN-negotiated incoming stream.
+enum HandshakeOutcome {
+    Business { peer_id: DeviceId, peer_addr: SocketAddr, role: ChannelRole, stream: ServerTlsStream<TcpStream> },
+    Pairing { peer_addr: SocketAddr, stream: PairingConnection },
 }
 
 impl PeerListener {
@@ -64,14 +105,8 @@ impl PeerListener {
         Ok((tcp, peer_addr))
     }
 
-    /// Accept and classify one incoming connection.
-    pub async fn accept(&self) -> Result<AcceptedTransport, TransportError> {
-        let (tcp, peer_addr) = self.accept_tcp().await?;
-        self.handshake(tcp, peer_addr).await
-    }
-
-    /// Complete the TLS handshake for an accepted TCP stream and classify it.
-    pub async fn handshake(&self, tcp: TcpStream, peer_addr: SocketAddr) -> Result<AcceptedTransport, TransportError> {
+    /// Complete the TLS handshake and classify an accepted TCP stream by ALPN.
+    async fn handshake(&self, tcp: TcpStream, peer_addr: SocketAddr) -> Result<HandshakeOutcome, TransportError> {
         let deadline = tokio::time::Instant::now() + self.handshake_timeout;
         let acceptor = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp);
         let start = timeout_at(deadline, acceptor)
@@ -108,10 +143,7 @@ impl PeerListener {
         let peer_id = fingerprint.device_id();
 
         if expected_alpn == ALPN_PAIRING {
-            return Ok(AcceptedTransport::Pairing {
-                peer_addr,
-                connection: Box::new(PairingConnection::Server(stream)),
-            });
+            return Ok(HandshakeOutcome::Pairing { peer_addr, stream: PairingConnection::Server(stream) });
         }
 
         if !self.trusted.is_trusted(fingerprint) {
@@ -130,24 +162,7 @@ impl PeerListener {
         .await
         .map_err(|_| TransportError::Timeout)??;
         debug!(%peer_addr, ?peer_id, ?role, "accepted business stream");
-        match role {
-            ChannelRole::FastControl => {
-                Ok(AcceptedTransport::Fast { peer_id, peer_addr, stream: Box::new(stream) as Box<dyn PeerTransport> })
-            }
-            ChannelRole::SlowData => {
-                Ok(AcceptedTransport::Slow { peer_id, peer_addr, stream: Box::new(stream) as Box<dyn PeerTransport> })
-            }
-        }
-    }
-}
-
-impl TransportListener for PeerListener {
-    fn local_addr(&self) -> Result<SocketAddr, TransportError> {
-        PeerListener::local_addr(self).map_err(TransportError::Io)
-    }
-
-    fn accept(&self) -> BoxFuture<'_, Result<AcceptedTransport, TransportError>> {
-        Box::pin(async move { PeerListener::accept(self).await })
+        Ok(HandshakeOutcome::Business { peer_id, peer_addr, role, stream })
     }
 }
 
@@ -155,31 +170,62 @@ impl TransportListener for PeerListener {
 /// cannot stall other incoming connections.
 struct ConcurrentListener {
     addr: SocketAddr,
-    rx: Mutex<mpsc::UnboundedReceiver<Result<AcceptedTransport, TransportError>>>,
+    business_rx: Mutex<mpsc::Receiver<AcceptedTransport>>,
+    pairing_rx: Mutex<mpsc::Receiver<AcceptedPairing>>,
     accept_task: JoinHandle<()>,
 }
 
 impl ConcurrentListener {
-    fn spawn(listener: PeerListener) -> Self {
+    fn spawn(listener: PeerListener, limits: BackendLimits) -> Self {
         let addr = listener.local_addr().unwrap_or_else(|_| SocketAddr::from(([0, 0, 0, 0], 0)));
         let listener = Arc::new(listener);
-        let (tx, rx) = mpsc::unbounded_channel();
-        let handshake_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+        let (business_tx, business_rx) = mpsc::channel::<AcceptedTransport>(limits.max_pending_accepted.max(1));
+        let (pairing_tx, pairing_rx) = mpsc::channel::<AcceptedPairing>(limits.max_pending_pairing.max(1));
+        let max_pending_accepted = limits.max_pending_accepted;
+        let max_pending_pairing = limits.max_pending_pairing;
         let accept_task = tokio::spawn(async move {
             loop {
                 match listener.accept_tcp().await {
                     Ok((tcp, peer_addr)) => {
-                        let Ok(permit) = handshake_limit.clone().try_acquire_owned() else {
+                        let limit = limits.handshakes.clone();
+                        let Ok(permit) = limit.clone().try_acquire_owned() else {
                             debug!(%peer_addr, "dropping inbound connection: concurrent TLS handshake limit reached");
                             drop(tcp);
                             continue;
                         };
                         let listener = listener.clone();
-                        let tx = tx.clone();
+                        let business_tx = business_tx.clone();
+                        let pairing_tx = pairing_tx.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             let result = listener.handshake(tcp, peer_addr).await;
-                            let _ = tx.send(result);
+                            match result {
+                                Ok(HandshakeOutcome::Business { peer_id, peer_addr, role, stream }) => {
+                                    let business = match role {
+                                        ChannelRole::FastControl => accepted_fast(peer_id, peer_addr, stream),
+                                        ChannelRole::SlowData => accepted_slow(peer_id, peer_addr, stream),
+                                    };
+                                    // 有界队列已满时按 §3 丢弃刚分类完的连接并记录告警。
+                                    if let Err(mpsc::error::TrySendError::Full(_)) = business_tx.try_send(business) {
+                                        warn!(
+                                            capacity = max_pending_accepted,
+                                            "accepted transport queue full; dropping connection"
+                                        );
+                                    }
+                                }
+                                Ok(HandshakeOutcome::Pairing { peer_addr, stream }) => {
+                                    let accepted = AcceptedPairing { peer_addr, connection: Box::new(stream) };
+                                    if let Err(mpsc::error::TrySendError::Full(_)) = pairing_tx.try_send(accepted) {
+                                        warn!(
+                                            capacity = max_pending_pairing,
+                                            "accepted pairing queue full; dropping pairing connection"
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    debug!(?err, "inbound handshake rejected");
+                                }
+                            }
                         });
                     }
                     Err(err) => {
@@ -189,8 +235,16 @@ impl ConcurrentListener {
                 }
             }
         });
-        Self { addr, rx: Mutex::new(rx), accept_task }
+        Self { addr, business_rx: Mutex::new(business_rx), pairing_rx: Mutex::new(pairing_rx), accept_task }
     }
+}
+
+fn accepted_fast(peer_id: DeviceId, peer_addr: SocketAddr, stream: ServerTlsStream<TcpStream>) -> AcceptedTransport {
+    AcceptedTransport::Fast { peer_id, peer_addr, stream: Box::new(stream) as Box<dyn PeerTransport> }
+}
+
+fn accepted_slow(peer_id: DeviceId, peer_addr: SocketAddr, stream: ServerTlsStream<TcpStream>) -> AcceptedTransport {
+    AcceptedTransport::Slow { peer_id, peer_addr, stream: Box::new(stream) as Box<dyn PeerTransport> }
 }
 
 impl Drop for ConcurrentListener {
@@ -206,20 +260,53 @@ impl TransportListener for ConcurrentListener {
 
     fn accept(&self) -> BoxFuture<'_, Result<AcceptedTransport, TransportError>> {
         Box::pin(async move {
-            self.rx.lock().await.recv().await.unwrap_or_else(|| {
-                Err(TransportError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "listener closed")))
+            self.business_rx.lock().await.recv().await.ok_or_else(|| {
+                TransportError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "listener closed"))
+            })
+        })
+    }
+
+    fn accept_pairing(&self) -> BoxFuture<'_, Result<AcceptedPairing, TransportError>> {
+        Box::pin(async move {
+            self.pairing_rx.lock().await.recv().await.ok_or_else(|| {
+                TransportError::Io(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "listener closed"))
             })
         })
     }
 }
 
 /// Primary concrete backend: TCP + TLS 1.3 mTLS on a single listening port.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct TcpTlsBackend;
+#[derive(Debug, Clone, Default)]
+pub struct TcpTlsBackend {
+    limits: BackendLimits,
+}
 
 impl TcpTlsBackend {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// 构造带自定义并发/队列上限的后端实例（供测试验证背压与饱和行为）。
+    pub fn with_limits(
+        max_concurrent_handshakes: usize,
+        max_pending_accepted: usize,
+        max_pending_pairing: usize,
+    ) -> Self {
+        Self {
+            limits: BackendLimits {
+                handshakes: Arc::new(Semaphore::new(max_concurrent_handshakes.max(1))),
+                max_pending_accepted: max_pending_accepted.max(1),
+                max_pending_pairing: max_pending_pairing.max(1),
+            },
+        }
+    }
+
+    fn acquire_dial_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, TransportError> {
+        self.limits
+            .handshakes
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| TransportError::Handshake("concurrent TLS handshake limit reached".to_string()))
     }
 }
 
@@ -232,7 +319,8 @@ impl TransportBackend for TcpTlsBackend {
         Box::pin(async move {
             let listener =
                 PeerListener::bind(addr, &context.identity, context.trusted, context.handshake_timeout).await?;
-            let listener: Box<dyn TransportListener> = Box::new(ConcurrentListener::spawn(listener));
+            let listener: Box<dyn TransportListener> =
+                Box::new(ConcurrentListener::spawn(listener, self.limits.clone()));
             Ok(listener)
         })
     }
@@ -244,6 +332,7 @@ impl TransportBackend for TcpTlsBackend {
         context: TransportContext,
     ) -> BoxFuture<'_, Result<Box<dyn PeerTransport>, TransportError>> {
         Box::pin(async move {
+            let _permit = self.acquire_dial_permit()?;
             let stream = dial_business(addr, expected_peer_id, ChannelRole::FastControl, &context).await?;
             Ok(Box::new(stream) as Box<dyn PeerTransport>)
         })
@@ -256,6 +345,7 @@ impl TransportBackend for TcpTlsBackend {
         context: TransportContext,
     ) -> BoxFuture<'_, Result<Box<dyn PeerTransport>, TransportError>> {
         Box::pin(async move {
+            let _permit = self.acquire_dial_permit()?;
             let stream = dial_business(addr, expected_peer_id, ChannelRole::SlowData, &context).await?;
             Ok(Box::new(stream) as Box<dyn PeerTransport>)
         })
@@ -267,7 +357,7 @@ async fn dial_business(
     expected_peer_id: DeviceId,
     role: ChannelRole,
     context: &TransportContext,
-) -> Result<TlsStream<TcpStream>, TransportError> {
+) -> Result<ClientTlsStream<TcpStream>, TransportError> {
     let deadline = tokio::time::Instant::now() + context.handshake_timeout;
     let tcp = timeout_at(deadline, TcpStream::connect(addr)).await.map_err(|_| TransportError::Timeout)??;
     tcp.set_nodelay(true)?;
