@@ -92,6 +92,11 @@ fn send_inputs_raw(inputs: &[INPUT]) -> u32 {
     if inputs.is_empty() {
         return 0;
     }
+    // SAFETY: `inputs` 是调用方保证存活的已初始化 `INPUT` 切片，长度与 `cInputs` 一致；
+    // `cbSize` 直接取 `size_of::<INPUT>()`，与本次编译目标 ABI 的结构体大小一致
+    // （x86_64 上为 40 字节、x86 上为 28 字节，均满足 SendInput 要求 `sizeof(INPUT)` 的约定），
+    // 绝不硬编码字面量；`SendInput` 只在调用期间读取该数组，不会保留指针。
+    // 返回 0 表示被 UIPI 阻断或失败。
     unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) }
 }
 
@@ -241,15 +246,22 @@ impl InputInjector for WindowsInputInjector {
             .find(|screen| &screen.id == screen_id)
             .ok_or(PlatformError::Unsupported("warp_pointer target screen is not present on this Windows desktop"))?;
         let (physical_x, physical_y) = geometry::logical_to_physical_point(screen, logical_x, logical_y);
+        // SAFETY: `SetCursorPos` 只接受两个像素坐标整数，无指针参数；坐标为已换算的物理桌面坐标，
+        // 返回 0 时回退到 `SendInput` 绝对位移路径。
         if unsafe { SetCursorPos(physical_x, physical_y) } != 0 {
             return Ok(());
         }
-        let desktop = VirtualDesktop {
-            x: unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) },
-            y: unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) },
-            w: unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) },
-            h: unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) },
-        };
+        // 四个 `GetSystemMetrics` 调用只接受系统度量索引常量（无指针参数），分别返回虚拟桌面
+        // 原点与整体宽高；数值随后交给 `virtual_desktop_absolute` 做溢出安全的归一化换算。
+        // SAFETY: `GetSystemMetrics` 只读取系统度量常量，无指针参数：虚拟桌面原点 X 坐标。
+        let desktop_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        // SAFETY: 读取虚拟桌面原点 Y 坐标常量，无指针参数。
+        let desktop_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        // SAFETY: 读取虚拟桌面整体宽度常量，无指针参数。
+        let desktop_w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) };
+        // SAFETY: 读取虚拟桌面整体高度常量，无指针参数。
+        let desktop_h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) };
+        let desktop = VirtualDesktop { x: desktop_x, y: desktop_y, w: desktop_w, h: desktop_h };
         let (norm_x, norm_y) = geometry::virtual_desktop_absolute(&desktop, physical_x, physical_y);
         let input = mouse_input(norm_x, norm_y, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
         let mut state = lock_state(&self.shared);

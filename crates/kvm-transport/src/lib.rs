@@ -29,6 +29,7 @@ mod tcp;
 mod tls;
 mod transport_trait;
 mod trust;
+mod trust_writer;
 
 pub use channel::{
     DEFAULT_RECV_QUEUE, DEFAULT_SEND_QUEUE, DEFAULT_WRITE_BATCH_BYTES, PeerLink, PeerLinkConfig, PeerLinkReceiver,
@@ -68,6 +69,7 @@ pub use transport_trait::{
     AcceptedTransport, PeerTransport, TransportBackend, TransportContext, TransportListener, TrustedSet,
 };
 pub use trust::{SharedTrustStore, TrustStore, TrustedPeer, unix_now_secs};
+pub use trust_writer::{AsyncTrustWriter, PendingTrustWrite, SyncTrustWriter, TrustCommit, TrustWriter};
 
 use thiserror::Error;
 

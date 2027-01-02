@@ -4,6 +4,7 @@
 //! 本机屏组读取、共享边捕获、键鼠注入与纯文本剪贴板互不耦合。
 
 use std::future::Future;
+use std::sync::Arc;
 
 use kvm_event::InputEvent;
 use kvm_layout::{ContourSegment, DisplayGroup};
@@ -121,6 +122,10 @@ pub trait EdgeInputCapture: Send {
 
     /// 上报当前后端支持的捕获能力。
     fn capabilities(&self) -> CaptureCapabilities;
+
+    /// 上层处理完 `EscapeHotkeyTriggered` 并完成抓取释放/归还后调用：复位后端逃生状态，
+    /// 允许后续 `set_grab_mask` 重新生效（只有 `evdev` 兜底后端需要显式复位，其余为空实现）。
+    fn reset_after_escape(&mut self) {}
 }
 
 /// 接口 3：键鼠注入、跨屏绝对入口落点与全量松键释放。
@@ -148,6 +153,16 @@ pub trait TextClipboard: Send {
 
     /// 运行时同步文本剪贴板字节上限（供后台引擎在启动加载配置或用户调整上限时调用）。
     fn set_max_bytes(&mut self, _max_bytes: usize) {}
+
+    /// 可选的无阻塞共享上限更新器：返回后允许后台引擎热路径在不等待慢写入的情况下立即同步上限。
+    fn max_bytes_updater(&self) -> Option<Arc<dyn Fn(usize) + Send + Sync>> {
+        None
+    }
+
+    /// 优雅关闭剪贴板后端并等待后台线程在有界超时内退出（避免在 Tokio 工作线程上阻塞 `join`）。
+    fn shutdown(&mut self) -> impl Future<Output = Result<(), PlatformError>> + Send {
+        async { Ok(()) }
+    }
 }
 
 #[cfg(test)]

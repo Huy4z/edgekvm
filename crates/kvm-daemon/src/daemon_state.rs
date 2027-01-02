@@ -173,13 +173,22 @@ pub struct CaptureCapabilitiesSnapshot {
     pub limitation_notice: Option<String>,
 }
 
+/// Wayland 桌面门户在未捕获态下的全局快捷键限制说明。
+///
+/// `xdg-desktop-portal` 的 `InputCapture` 只在已激活的抓取会话里转发按键事件：当本机
+/// **设备**未被门户捕获（例如某台**设备**的**本机屏组**悬空、没有可跨的**共享边**）时，
+/// `LeftAlt + 1..9` 这类全局快捷键无法被后台引擎看到，只能先跨共享边进入抓取态，
+/// 或改用本机控制界面切换**焦点屏幕**。这是 Wayland 门户的平台限制。
+pub const WAYLAND_UNCAPTURED_SHORTCUT_LIMITATION: &str = "当前以 Ubuntu GNOME Wayland 桌面门户运行：未进入任何抓取状态（例如某台设备的本机屏组悬空、没有可跨越的共享边）时，portal 不会转发全局快捷键（如 LeftAlt + 1..9 悬空设备直切）与键盘事件，这是 Wayland 门户的平台限制；请先跨共享边进入抓取状态，或改用本机控制界面切换焦点屏幕。";
+
 impl CaptureCapabilitiesSnapshot {
     pub fn from_platform(caps: CaptureCapabilities) -> Self {
         let limitation_notice = if !caps.independent_pointer_keyboard_grab && caps.edge_portal_capture {
-            Some(
-                "当前 Ubuntu GNOME Wayland 门户在跨屏激活时会同时接管鼠标与键盘，未切换的一侧输入会在本地被过滤；按 左Ctrl + 左Alt + 退格键 可随时立刻归还本机。"
-                    .to_string(),
-            )
+            // Wayland 门户主路径：同时说明双通道抓取限制与“未捕获态全局快捷键不可用”的平台限制。
+            Some(format!(
+                "当前 Ubuntu GNOME Wayland 门户在跨屏激活时会同时接管鼠标与键盘，未切换的一侧输入会在本地被过滤；按 左Ctrl + 左Alt + 退格键 可随时立刻归还本机。{}",
+                WAYLAND_UNCAPTURED_SHORTCUT_LIMITATION
+            ))
         } else if !caps.edge_portal_capture {
             Some(
                 "当前平台后端不支持操作系统共享边触发，请使用快捷键（LeftAlt + 1..9）或控制界面切换焦点屏幕。"
@@ -452,5 +461,30 @@ mod tests {
         assert!(peer.last_addrs.contains(&peer_addr.to_string()), "stored peer addr must still be recovered");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wayland_portal_capabilities_surface_uncaptured_shortcut_portal_limitation() {
+        let wayland = CaptureCapabilitiesSnapshot::from_platform(CaptureCapabilities {
+            independent_pointer_keyboard_grab: false,
+            edge_portal_capture: true,
+        });
+        let notice = wayland.limitation_notice.expect("Wayland portal path must expose limitation notice");
+        assert!(
+            notice.contains(WAYLAND_UNCAPTURED_SHORTCUT_LIMITATION),
+            "Wayland portal path must expose the portal shortcut limitation notice"
+        );
+
+        // 非 Wayland（支持独立抓取且支持门户）不应误报 Wayland 门户限制。
+        let full = CaptureCapabilitiesSnapshot::from_platform(CaptureCapabilities::FULL);
+        assert!(full.limitation_notice.is_none());
+
+        // 无门户共享边的后端（Linux evdev 兜底）保留原有快捷键提示，不混入 Wayland 提示。
+        let fallback = CaptureCapabilitiesSnapshot::from_platform(CaptureCapabilities {
+            independent_pointer_keyboard_grab: true,
+            edge_portal_capture: false,
+        });
+        let fallback_notice = fallback.limitation_notice.expect("fallback must explain edge portal absence");
+        assert!(!fallback_notice.contains("Wayland"));
     }
 }

@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+test-utils = []
+
 [lints]
 workspace = true
 
@@ -30,5 +33,6 @@ ring.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+kvm-daemon = { path = ".", features = ["test-utils"] }
 kvm-platform = { workspace = true, features = ["test-utils"] }
 kvm-transport = { workspace = true, features = ["test-utils"] }

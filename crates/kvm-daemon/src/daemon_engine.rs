@@ -1,7 +1,10 @@
 //! 多设备对等后台引擎装配与 `tokio::select!` 主事件循环。
 //!
-//! 将 `kvm-core`、`kvm-layout`、`kvm-transport` 与 `kvm-platform` 四个正交接口组装成
-//! 可独立运行的 [`EdgeKvmDaemon`]，对外暴露 [`DaemonHandle`] 控制接缝。
+//! 关键约束：
+//! - 剪贴板 actor 放到所有可失败启动步骤之后再派生，避免半初始化泄漏；
+//! - `clipboard_actor_rx` 保持持续可用，确保即使 `next_change` 终止报错也能回收 `WriteDone` / `WriteSkipped`；
+//! - 周期滴答自动重试未落盘脏信任快照；
+//! - 关停路径在完成剪贴板停止、状态 `flush_async` 与信任 `retry_and_flush_trust_async` 后才回复调用方并透传失败。
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
@@ -14,15 +17,20 @@ use kvm_platform::{
 };
 use kvm_proto::{DeviceId, WireMember};
 use kvm_transport::{
-    DiscoveryConfig, Identity, LanDiscovery, LocalPairingInfo, PeerPool, SharedTrustStore, TrustStore, UdpDiscovery,
+    AsyncTrustWriter, DiscoveryConfig, Identity, LanDiscovery, LocalPairingInfo, PeerPool, SharedTrustStore,
+    TrustStore, TrustWriter, UdpDiscovery,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Semaphore, broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::config::{DaemonConfig, DaemonStateFile};
-use crate::daemon_actions::{DaemonRuntime, PlatformBundle, lock_trust_read};
-use crate::daemon_clipboard::{ClipboardTaskEvent, LocalClipboardCache, spawn_receive_slow_link};
+use crate::daemon_actions::{
+    DaemonRuntime, MAX_CONCURRENT_PERSIST_CONFIRMS, PlatformBundle, RuntimePlatform, lock_trust_read,
+};
+use crate::daemon_clipboard::{
+    ClipboardActorEvent, ClipboardBackend, ClipboardTaskEvent, LocalClipboardCache, spawn_receive_slow_link,
+};
 use crate::daemon_events::{
     DiscoveryScanMessage, handle_capture_event, handle_clipboard_task_event, handle_discovery_report,
     handle_pairing_event, handle_peer_event, handle_peer_frame, maybe_trigger_discovery_reconnect,
@@ -30,9 +38,12 @@ use crate::daemon_events::{
 use crate::daemon_handle::DaemonHandle;
 use crate::daemon_pairing::{PairingManager, PairingTaskEvent};
 use crate::daemon_state::DaemonEvent;
+use crate::daemon_trust::{maybe_retry_dirty_trust, retry_and_flush_trust_async};
+use crate::persist::StatePersister;
 
 const CMD_QUEUE_CAPACITY: usize = 256;
 const EVENT_BUS_CAPACITY: usize = 256;
+const CLIPBOARD_ACTOR_QUEUE: usize = 16;
 
 /// 多设备信任设备群后台引擎入口。
 pub struct EdgeKvmDaemon;
@@ -49,7 +60,7 @@ impl EdgeKvmDaemon {
         I: InputInjector + 'static,
         B: TextClipboard + 'static,
     {
-        Self::start_with_async_discovery(config, platform, |disc_cfg| async move {
+        Self::start_inner(config, platform, None, None, |disc_cfg| async move {
             let udp = UdpDiscovery::bind(disc_cfg).await?;
             Ok(Arc::new(udp) as Arc<dyn LanDiscovery>)
         })
@@ -69,12 +80,36 @@ impl EdgeKvmDaemon {
         B: TextClipboard + 'static,
         F: FnOnce(DiscoveryConfig) -> Result<Arc<dyn LanDiscovery>>,
     {
-        Self::start_with_async_discovery(config, platform, |disc_cfg| async move { make_discovery(disc_cfg) }).await
+        Self::start_inner(config, platform, None, None, |disc_cfg| async move { make_discovery(disc_cfg) }).await
     }
 
-    async fn start_with_async_discovery<D, C, I, B, F, Fut>(
+    /// 测试专用入口：允许同时注入可控 `TrustWriter` 与 `StatePersister`，验证慢写盘、失败重试与关停屏障。
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn start_with_test_writers<D, C, I, B, F>(
+        config: DaemonConfig,
+        platform: PlatformBundle<D, C, I, B>,
+        trust_writer: Option<Arc<dyn TrustWriter>>,
+        state_persister: Option<StatePersister>,
+        make_discovery: F,
+    ) -> Result<(DaemonHandle, JoinHandle<Result<()>>)>
+    where
+        D: DisplayGroupProvider + 'static,
+        C: EdgeInputCapture + 'static,
+        I: InputInjector + 'static,
+        B: TextClipboard + 'static,
+        F: FnOnce(DiscoveryConfig) -> Result<Arc<dyn LanDiscovery>>,
+    {
+        Self::start_inner(config, platform, trust_writer, state_persister, |disc_cfg| async move {
+            make_discovery(disc_cfg)
+        })
+        .await
+    }
+
+    async fn start_inner<D, C, I, B, F, Fut>(
         mut config: DaemonConfig,
         mut platform: PlatformBundle<D, C, I, B>,
+        custom_trust_writer: Option<Arc<dyn TrustWriter>>,
+        custom_persister: Option<StatePersister>,
         make_discovery: F,
     ) -> Result<(DaemonHandle, JoinHandle<Result<()>>)>
     where
@@ -98,7 +133,12 @@ impl EdgeKvmDaemon {
         if config.display_name.is_empty() {
             config.display_name = state_file.display_name.clone();
         }
-        let trust: SharedTrustStore = Arc::new(RwLock::new(TrustStore::open(config.trust_store_path())?));
+        let trust_writer: Arc<dyn TrustWriter> = match custom_trust_writer {
+            Some(w) => w,
+            None => Arc::new(AsyncTrustWriter::spawn(config.trust_store_path()).context("spawn trust store writer")?),
+        };
+        let trust: SharedTrustStore =
+            Arc::new(RwLock::new(TrustStore::open_with_writer(config.trust_store_path(), trust_writer)?));
 
         let mut pool_cfg = config.peer_pool.clone();
         pool_cfg.max_clipboard_bytes = state_file.clipboard_max_bytes;
@@ -124,8 +164,13 @@ impl EdgeKvmDaemon {
         let mut engine =
             PeerGroupEngine::with_layout_config(local_id, config.display_name.clone(), local_group, config.layout, now);
         apply_persisted_state(&mut engine, &state_file, &trust, local_id, now);
-        platform.clipboard.set_max_bytes(state_file.clipboard_max_bytes);
         pool.sync_trust_store(&trust)?;
+
+        let persister = match custom_persister {
+            Some(p) => p,
+            None => StatePersister::spawn(config.state_path())
+                .map_err(|err| anyhow::anyhow!("spawn state writer: {err}"))?,
+        };
 
         let (cmd_tx, cmd_rx) = mpsc::channel(CMD_QUEUE_CAPACITY);
         let (events_tx, _) = broadcast::channel(EVENT_BUS_CAPACITY);
@@ -154,6 +199,19 @@ impl EdgeKvmDaemon {
         );
         let _ = platform.capture.update_edge_portals(&initial_edge_portals);
 
+        // 所有可失败启动步骤都已成功后，再启动剪贴板独立 actor（且拥有者 Drop 自动 abort）。
+        let mut clipboard_raw = platform.clipboard;
+        clipboard_raw.set_max_bytes(state_file.clipboard_max_bytes);
+        let (clipboard_actor_tx, clipboard_actor_rx) = mpsc::channel(CLIPBOARD_ACTOR_QUEUE);
+        let clipboard = ClipboardBackend::spawn(
+            clipboard_raw,
+            state_file.clipboard_max_bytes,
+            engine.switches().can_sync_clipboard(),
+            clipboard_actor_tx,
+        );
+
+        let runtime_platform =
+            RuntimePlatform { display: platform.display, capture: platform.capture, injector: platform.injector };
         let runtime = DaemonRuntime {
             config,
             local_id,
@@ -161,11 +219,14 @@ impl EdgeKvmDaemon {
             pool,
             trust,
             discovery,
-            platform,
+            platform: runtime_platform,
+            clipboard,
             pairing,
             clipboard_cache: LocalClipboardCache::default(),
             clipboard_tx,
             events_tx: events_tx.clone(),
+            persister,
+            persist_confirm_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PERSIST_CONFIRMS)),
             last_grab: PlatformGrabMask::NONE,
             last_edge_portals: initial_edge_portals,
             recent_layout_conflict: None,
@@ -174,7 +235,7 @@ impl EdgeKvmDaemon {
         };
 
         let handle = DaemonHandle::new(local_id, listen_addr, cmd_tx, events_tx);
-        let task = tokio::spawn(run_loop(runtime, cmd_rx, pairing_rx, clipboard_rx));
+        let task = tokio::spawn(run_loop(runtime, cmd_rx, pairing_rx, clipboard_rx, clipboard_actor_rx));
         info!(%listen_addr, "EdgeKVM multi-device daemon started");
         Ok((handle, task))
     }
@@ -208,23 +269,24 @@ fn apply_persisted_state(
     }
 }
 
-async fn run_loop<D, C, I, B>(
-    mut rt: DaemonRuntime<D, C, I, B>,
+async fn run_loop<D, C, I>(
+    mut rt: DaemonRuntime<D, C, I>,
     mut cmd_rx: mpsc::Receiver<crate::daemon_handle::DaemonCommand>,
     mut pairing_rx: mpsc::UnboundedReceiver<PairingTaskEvent>,
     mut clipboard_rx: mpsc::UnboundedReceiver<ClipboardTaskEvent>,
+    mut clipboard_actor_rx: mpsc::Receiver<ClipboardActorEvent>,
 ) -> Result<()>
 where
     D: DisplayGroupProvider,
     C: EdgeInputCapture,
     I: InputInjector,
-    B: TextClipboard,
 {
     let (disc_tx, mut disc_rx) = mpsc::unbounded_channel::<DiscoveryScanMessage>();
     let mut tick = tokio::time::interval(rt.config.tick_interval.max(Duration::from_millis(10)));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let pool = rt.pool.clone();
-    let mut clipboard_watch_enabled = true;
+    let mut clipboard_actor_alive = true;
+    let mut shutdown_reply = None;
 
     loop {
         tokio::select! {
@@ -232,7 +294,8 @@ where
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(cmd) => {
-                        if rt.handle_command(cmd).await {
+                        if let Some(reply) = rt.handle_command(cmd).await {
+                            shutdown_reply = Some(reply);
                             break;
                         }
                     }
@@ -294,9 +357,9 @@ where
                     }
                 }
             }
-            clip = rt.platform.clipboard.next_change(), if clipboard_watch_enabled => {
-                match clip {
-                    Ok(change) => {
+            clip_event = clipboard_actor_rx.recv(), if clipboard_actor_alive => {
+                match clip_event {
+                    Some(ClipboardActorEvent::Change(Ok(change))) => {
                         let (outcome, actions) = rt.engine.on_local_clipboard_changed(&change.text, false);
                         match outcome {
                             LocalClipboardOutcome::EmitOffer(meta) => {
@@ -309,18 +372,41 @@ where
                             _ => {}
                         }
                     }
-                    Err(PlatformError::ClipboardTooLarge { byte_len, max_bytes }) => {
+                    Some(ClipboardActorEvent::Change(Err(PlatformError::ClipboardTooLarge { byte_len, max_bytes }))) => {
                         if rt.engine.switches().can_sync_clipboard() {
                             rt.emit(DaemonEvent::ClipboardSkipped { byte_len, max_bytes });
                         }
                     }
-                    Err(PlatformError::Unsupported(reason)) => {
-                        clipboard_watch_enabled = false;
-                        warn!(%reason, "clipboard watch unsupported by backend; disabling clipboard watch branch");
+                    Some(ClipboardActorEvent::Change(Err(PlatformError::Unsupported(reason)))) => {
+                        // 仅监听分支在 actor 内停止，通道保持存活以继续接收 WriteDone/WriteSkipped。
+                        warn!(%reason, "clipboard watch unsupported by backend; keeping write completion channel active");
                     }
-                    Err(err) => {
-                        clipboard_watch_enabled = false;
-                        warn!(error = %err, "clipboard watch ended with error; disabling clipboard watch branch");
+                    Some(ClipboardActorEvent::Change(Err(err))) => {
+                        warn!(error = %err, "clipboard watch ended with error; keeping write completion channel active");
+                    }
+                    Some(ClipboardActorEvent::WriteDone { rev, owner, sha256, byte_len, result }) => {
+                        match result {
+                            Ok(()) => {
+                                rt.engine.on_remote_clipboard_apply_succeeded(rev, owner, sha256);
+                                rt.emit(DaemonEvent::ClipboardSynced { rev, owner, byte_len });
+                            }
+                            Err(PlatformError::ClipboardTooLarge { byte_len, max_bytes }) => {
+                                rt.engine.on_remote_clipboard_apply_failed(rev, owner, sha256);
+                                rt.emit(DaemonEvent::ClipboardSkipped { byte_len, max_bytes });
+                            }
+                            Err(err) => {
+                                rt.engine.on_remote_clipboard_apply_failed(rev, owner, sha256);
+                                rt.emit(DaemonEvent::StateChanged);
+                                warn!(rev, ?owner, error = %err, "failed to write synced clipboard text");
+                            }
+                        }
+                    }
+                    Some(ClipboardActorEvent::WriteSkipped { rev, owner, sha256 }) => {
+                        rt.engine.on_remote_clipboard_apply_failed(rev, owner, sha256);
+                        rt.emit(DaemonEvent::StateChanged);
+                    }
+                    None => {
+                        clipboard_actor_alive = false;
                     }
                 }
             }
@@ -333,6 +419,7 @@ where
                 }
             }
             _ = tick.tick() => {
+                maybe_retry_dirty_trust(&rt.trust);
                 maybe_trigger_discovery_reconnect(&mut rt, &disc_tx);
             }
         }
@@ -343,6 +430,29 @@ where
     rt.apply_actions(escape, now).await;
     let _ = rt.platform.capture.set_grab_mask(PlatformGrabMask::NONE);
     let _ = rt.platform.injector.release_all();
+    rt.clipboard.shutdown().await;
     rt.persist_state();
+
+    // 关停路径在完成状态与信任库落盘（含脏快照重试）后才回复调用方，并透传失败原因。
+    let state_flush = rt.persister.flush_async().await;
+    let trust_flush = retry_and_flush_trust_async(rt.trust.clone()).await;
+    let shutdown_res = match (state_flush, trust_flush) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) => {
+            warn!(error = %e, "failed to flush daemon state on shutdown");
+            Err(anyhow::anyhow!("failed to flush daemon state on shutdown: {e}"))
+        }
+        (Ok(()), Err(e)) => {
+            warn!(error = %e, "failed to flush trust store on shutdown");
+            Err(anyhow::anyhow!("failed to flush trust store on shutdown: {e}"))
+        }
+        (Err(se), Err(te)) => {
+            warn!(state_err = %se, trust_err = %te, "failed to flush daemon state and trust store on shutdown");
+            Err(anyhow::anyhow!("shutdown flush failed: state={se}; trust={te}"))
+        }
+    };
+    if let Some(reply) = shutdown_reply {
+        let _ = reply.send(shutdown_res);
+    }
     Ok(())
 }

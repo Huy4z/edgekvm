@@ -15,8 +15,11 @@ mod daemon_engine;
 mod daemon_events;
 mod daemon_handle;
 mod daemon_pairing;
+mod daemon_runtime_ops;
 mod daemon_state;
+mod daemon_trust;
 pub mod firewall;
+mod persist;
 pub mod ui_assets;
 
 pub use config::{
@@ -33,4 +36,6 @@ pub use daemon_state::{
     PairingSessionSummary, PeerStatusSnapshot, PendingApprovalSummary, RoutingSnapshot, SharedEdgeSnapshot,
     WorkspaceSnapshot,
 };
+#[cfg(any(test, feature = "test-utils"))]
+pub use persist::{PersistError, StatePersister, StateWriterFn};
 pub use ui_assets::{ControlUiAssets, EmbeddedControlUi};

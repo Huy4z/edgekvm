@@ -426,3 +426,62 @@ fn windows_keyboard_hook_switches_focus_from_local_via_left_alt_digit_without_st
     assert!(!engine.grab_mask().keyboard);
     assert!(engine.outbound_key_guard().is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn escape_hotkey_returns_control_without_exiting_daemon_or_capture() {
+    let hub = InMemoryDiscoveryHub::new();
+    let a = SimNode::spawn(&hub, "sc2-escape-a", "Dev-A").await;
+    let b = SimNode::spawn(&hub, "sc2-escape-b", "Dev-B").await;
+    pair_nodes(&a, &b).await;
+    wait_group_converged(&[&a, &b]).await;
+    arrange_horizontal_line(&a, &[&a, &b]).await;
+
+    // 进入跨屏抓取：A 鼠标滑过共享边并由点击切焦进入 B（GrabMask::BOTH）。
+    a.handle.set_local_pointer_xy(1910, 540).await.unwrap();
+    a.capture.push_input(InputEvent::MouseMotion { dx: 20, dy: 0 }).await;
+    a.capture.push_input(InputEvent::MouseButton { button: BTN_LEFT, pressed: true }).await;
+    a.capture.push_input(InputEvent::MouseButton { button: BTN_LEFT, pressed: false }).await;
+    wait_until("A grabs both modalities on B", Duration::from_secs(3), || async {
+        a.capture.grab_mask() == GrabMask::BOTH
+    })
+    .await;
+
+    // 先确认对端确实收到了 LeftCtrl 按下：逃生后必须补发其抬起（松键）。
+    let _ = b.injector.take();
+    a.capture.push_input(InputEvent::Key { code: KEY_LEFTCTRL, pressed: true }).await;
+    wait_until("B receives LeftCtrl down before escape", Duration::from_secs(3), || async {
+        b.injector.snapshot().contains(&InputEvent::Key { code: KEY_LEFTCTRL, pressed: true })
+    })
+    .await;
+
+    // 触发底层逃生热键：抓取清零、焦点/指针归还本机、已按下键位释放。
+    a.capture.trigger_escape_hotkey().await;
+    wait_until("escape releases grab and returns local control", Duration::from_secs(3), || async {
+        a.capture.grab_mask() == GrabMask::NONE
+            && a.handle
+                .snapshot()
+                .await
+                .map(|s| s.routing.pointer_device == a.id() && s.routing.focused_device == a.id())
+                .unwrap_or(false)
+    })
+    .await;
+    wait_until("B receives LeftCtrl up after escape (no stuck key on peer)", Duration::from_secs(3), || async {
+        b.injector.snapshot().contains(&InputEvent::Key { code: KEY_LEFTCTRL, pressed: false })
+    })
+    .await;
+
+    // 后台引擎必须继续存活：快照仍可用、且能重新跨屏建立抓取（证明 escape 不会退出事件循环）。
+    let still_alive = a.handle.snapshot().await.expect("daemon must stay alive after escape hotkey");
+    assert_eq!(still_alive.routing.focused_device, a.id());
+    a.clipboard.simulate_external_change("alive-after-escape").await;
+    a.handle.set_local_pointer_xy(1910, 540).await.unwrap();
+    a.capture.push_input(InputEvent::MouseMotion { dx: 20, dy: 0 }).await;
+    wait_until("A can re-grab after escape (engine still running)", Duration::from_secs(3), || async {
+        a.capture.grab_mask() == GrabMask::POINTER
+            && a.handle.snapshot().await.map(|s| s.routing.pointer_device == b.id()).unwrap_or(false)
+    })
+    .await;
+
+    a.shutdown().await;
+    b.shutdown().await;
+}

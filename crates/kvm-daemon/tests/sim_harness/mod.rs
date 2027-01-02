@@ -63,6 +63,12 @@ pub struct SimNode {
 }
 
 impl SimNode {
+    /// 仅消费既有配置目录中的状态，不阻塞等待后台写盘完成（用于验证异步落盘收敛）。
+    pub fn read_state_file(config_dir: &std::path::Path) -> Option<kvm_daemon::DaemonStateFile> {
+        let raw = fs::read(config_dir.join(kvm_daemon::DAEMON_STATE_FILE)).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
     pub async fn spawn(hub: &InMemoryDiscoveryHub, tag: &str, name: &str) -> Self {
         let dir = temp_config_dir(tag);
         let cfg = fast_sim_config(dir, name);
@@ -70,6 +76,16 @@ impl SimNode {
     }
 
     pub async fn spawn_with_config(hub: &InMemoryDiscoveryHub, cfg: DaemonConfig, screens: Vec<Screen>) -> Self {
+        Self::spawn_with_test_writers(hub, cfg, screens, None, None).await
+    }
+
+    pub async fn spawn_with_test_writers(
+        hub: &InMemoryDiscoveryHub,
+        cfg: DaemonConfig,
+        screens: Vec<Screen>,
+        trust_writer: Option<Arc<dyn kvm_transport::TrustWriter>>,
+        state_persister: Option<kvm_daemon::StatePersister>,
+    ) -> Self {
         let config_dir = cfg.config_dir.clone();
         let name = cfg.display_name.clone();
         let primary = screens.first().map(|s| s.id.clone()).unwrap_or_else(|| ScreenId::from("main"));
@@ -85,17 +101,18 @@ impl SimNode {
         let disc_slot: Arc<std::sync::Mutex<Option<MockDiscovery>>> = Arc::new(std::sync::Mutex::new(None));
         let disc_slot_inner = disc_slot.clone();
 
-        let (handle, task) = EdgeKvmDaemon::start_with_discovery(cfg, platform, move |disc_cfg| {
-            let port = disc_cfg.tcp_port;
-            let nic =
-                DiscoveryInterface::ipv4("eth0", Ipv4Addr::new(192, 168, 10, 10), Ipv4Addr::new(255, 255, 255, 0));
-            let mock = hub_clone.register(disc_cfg, vec![nic]);
-            mock.set_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
-            *disc_slot_inner.lock().unwrap() = Some(mock.clone());
-            Ok(Arc::new(mock) as Arc<dyn LanDiscovery>)
-        })
-        .await
-        .expect("start simulated daemon");
+        let (handle, task) =
+            EdgeKvmDaemon::start_with_test_writers(cfg, platform, trust_writer, state_persister, move |disc_cfg| {
+                let port = disc_cfg.tcp_port;
+                let nic =
+                    DiscoveryInterface::ipv4("eth0", Ipv4Addr::new(192, 168, 10, 10), Ipv4Addr::new(255, 255, 255, 0));
+                let mock = hub_clone.register(disc_cfg, vec![nic]);
+                mock.set_addr(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port));
+                *disc_slot_inner.lock().unwrap() = Some(mock.clone());
+                Ok(Arc::new(mock) as Arc<dyn LanDiscovery>)
+            })
+            .await
+            .expect("start simulated daemon");
 
         let discovery = disc_slot.lock().unwrap().take().expect("discovery registered");
         Self {

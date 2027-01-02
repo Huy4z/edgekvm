@@ -19,6 +19,8 @@ use crate::{ClipboardChange, DisplayGroupProvider, PlatformError, TextClipboard}
 
 #[path = "linux_capture.rs"]
 mod capture;
+#[path = "linux_capture_task.rs"]
+mod capture_task;
 #[path = "linux_discovery.rs"]
 mod discovery;
 #[path = "linux_injector.rs"]

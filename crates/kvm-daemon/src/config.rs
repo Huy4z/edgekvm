@@ -284,6 +284,13 @@ impl DaemonStateFile {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_write_with_replace(path, bytes, |tmp, dst| fs::rename(tmp, dst))
+}
+
+fn atomic_write_with_replace<F>(path: &Path, bytes: &[u8], replace: F) -> std::io::Result<()>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     if let Some(parent) = path.parent()
@@ -303,17 +310,20 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         options.mode(0o600);
     }
     let mut tmp = options.open(&tmp_path)?;
-    tmp.write_all(bytes)?;
-    tmp.sync_all()?;
+    if let Err(err) = tmp.write_all(bytes).and_then(|()| tmp.sync_all()) {
+        drop(tmp);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     drop(tmp);
 
-    #[cfg(windows)]
-    {
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
+    // `fs::rename` 在两个平台都提供原子替换语义（Unix `rename(2)` 覆盖已存在目标；
+    // Windows 标准库使用 `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` 原子覆盖），
+    // 不再先删旧文件，避免崩溃/失败时丢失上一版或让读取方看到空文件；失败时保留旧文件并清理临时文件。
+    if let Err(err) = replace(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    fs::rename(&tmp_path, path)?;
     #[cfg(unix)]
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -393,6 +403,43 @@ mod tests {
         assert!(!restored_ws.group(&dev_b).unwrap().online, "restored peer starts as offline placeholder");
         assert_eq!(restored_ws.anchor_for(&dev_b, "main:0,0,1920,1080"), Some((1920, 0)));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_replace_over_existing_target_keeps_previous_on_failure_and_cleans_temp() {
+        let dir = temp_dir("replace");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(DAEMON_STATE_FILE);
+        let a = DaemonStateFile::default_for("first");
+        let b = DaemonStateFile::default_for("second");
+        a.save_atomic(&path).unwrap();
+        // 覆盖已存在的目标文件必须成功（不再先删旧文件）。
+        b.save_atomic(&path).unwrap();
+        let original_bytes = fs::read(&path).unwrap();
+        let loaded = DaemonStateFile::load_or_default(&path, "ignored").unwrap();
+        assert_eq!(loaded.display_name, "second");
+
+        // 在同一个已存在目标文件上注入替换失败：验证原内容完好且不残留 .tmp 文件。
+        let err = atomic_write_with_replace(&path, b"corrupted-replacement", |tmp, dst| {
+            assert!(tmp.exists(), "temp file must be created and synced before replace");
+            assert_eq!(dst, path.as_path(), "failure must be injected on the exact existing target file");
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "simulated rename failure"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            original_bytes,
+            "existing target file must stay intact on replace failure"
+        );
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "failed replace must clean temp files, got {leftovers:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

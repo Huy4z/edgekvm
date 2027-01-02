@@ -95,12 +95,61 @@ impl DeviceRoutePlan {
     }
 }
 
+/// 逃生热键当前按住的键集合：由 `EscapeHotkeyDetector` 提供给设备任务，
+/// 用于在逃生瞬间补发抬起事件、避免按键残留在系统或远端。
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EscapeHeldKeys {
+    held: HashSet<u16>,
+}
+
+impl EscapeHeldKeys {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.held.len()
+    }
+
+    /// 记录一次按键按下/抬起；与逃生检测器共享同一套键位合法性判断。
+    pub fn observe(&mut self, code: u16, pressed: bool) {
+        if !EMERGENCY_KEYS.contains(&code) {
+            return;
+        }
+        if pressed {
+            self.held.insert(code);
+        } else {
+            self.held.remove(&code);
+        }
+    }
+
+    /// 按固定顺序返回当前按住的键（`LeftCtrl`、`LeftAlt`、`Backspace`）。
+    pub fn codes(&self) -> Vec<u16> {
+        EMERGENCY_KEYS.iter().copied().filter(|code| self.held.contains(code)).collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.held.clear();
+    }
+}
+
 const EMERGENCY_KEYS: [u16; 3] = [KEY_LEFTCTRL, KEY_LEFTALT, KEY_BACKSPACE];
 
 /// 不可关闭的底层逃生热键检测器：`左Ctrl + 左Alt + 退格键`。
 #[derive(Debug, Default)]
 pub struct EscapeHotkeyDetector {
     held: HashSet<u16>,
+}
+
+impl EscapeHotkeyDetector {
+    /// 把内部按住集合导出为 [`EscapeHeldKeys`]，便于设备任务在触发后补发抬起。
+    pub fn held_keys(&self) -> EscapeHeldKeys {
+        EscapeHeldKeys { held: self.held.clone() }
+    }
 }
 
 impl EscapeHotkeyDetector {
@@ -232,6 +281,33 @@ mod tests {
         assert!(!detector.on_key(KEY_LEFTALT, true));
         // 右 Ctrl 仍按住时再按左 Ctrl 才满足 LeftCtrl+LeftAlt+Backspace。
         assert!(detector.on_key(KEY_LEFTCTRL, true));
+    }
+
+    #[test]
+    fn escape_held_keys_reports_keys_to_release_in_stable_order() {
+        let mut detector = EscapeHotkeyDetector::new();
+        assert!(detector.held_keys().is_empty());
+
+        detector.on_key(KEY_LEFTCTRL, true);
+        detector.on_key(KEY_BACKSPACE, true);
+        detector.on_key(KEY_A, true);
+        let held = detector.held_keys();
+        assert_eq!(held.codes(), vec![KEY_LEFTCTRL, KEY_BACKSPACE], "only escape keys in stable order");
+        assert_eq!(held.len(), 2);
+
+        detector.on_key(KEY_LEFTALT, true);
+        let held = detector.held_keys();
+        assert_eq!(held.codes(), vec![KEY_LEFTCTRL, KEY_LEFTALT, KEY_BACKSPACE]);
+        detector.on_key(KEY_LEFTALT, false);
+        assert_eq!(detector.held_keys().codes(), vec![KEY_LEFTCTRL, KEY_BACKSPACE]);
+
+        let mut custom = EscapeHeldKeys::new();
+        custom.observe(KEY_A, true);
+        assert!(custom.is_empty(), "unrelated keys are never tracked as held escape modifiers");
+        custom.observe(KEY_LEFTALT, true);
+        assert_eq!(custom.codes(), vec![KEY_LEFTALT]);
+        custom.clear();
+        assert!(custom.is_empty());
     }
 
     #[test]
