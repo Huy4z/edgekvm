@@ -3,7 +3,14 @@
 //! - 持久化写入采用「同目录临时文件 → `sync_all` → 原子 `rename`」；
 //! - 被移除的 **设备** 保留 `revoked` 墓碑记录，只有重新完成 6 位**配对码**握手才能清除墓碑
 //!   （或在收到已鉴权群内可信设备同步的重新配对记录且经本机审批通过后触发）；
+//! - 并发与热路径：`TrustStore` 自身默认同步写盘（供 CLI/测试使用）；后台引擎通过
+//!   [`TrustStore::open_with_writer`] 注入 [`AsyncTrustWriter`] 后，状态机变更立即在内存中生效并
+//!   生成快照，真正的磁盘 IO 交给专用写盘线程串行完成，事件循环只做一次入队；
 //! - 信任名单的 `RwLock` 若中毒绝不静默吞错或按“不信任/信任”敷衍返回，一律恢复内部状态并记录 `warn!` 告警。
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::trust_writer::{PendingTrustWrite, SyncTrustWriter, TrustWriter};
 
 use std::collections::HashMap;
 use std::fs;
@@ -81,11 +88,21 @@ struct DiskFile {
 pub struct TrustStore {
     path: PathBuf,
     peers: HashMap<DeviceId, TrustedPeer>,
+    writer: Arc<dyn TrustWriter>,
+    last_commit: u64,
+    mutation_seq: u64,
+    submitted_mutation_seq: u64,
+    last_submit_error: Option<String>,
 }
 
 impl TrustStore {
-    /// 打开信任名单；文件不存在时视为空名单，损坏时返回错误而不是覆盖数据。
+    /// 打开信任名单（同步写盘）：文件不存在时视为空名单，损坏时返回错误而不是覆盖数据。
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, TransportError> {
+        Self::open_with_writer(path, Arc::new(SyncTrustWriter))
+    }
+
+    /// 打开信任名单并注入写盘后端：后台引擎使用 [`AsyncTrustWriter`] 把落盘移出事件循环。
+    pub fn open_with_writer(path: impl Into<PathBuf>, writer: Arc<dyn TrustWriter>) -> Result<Self, TransportError> {
         let path = path.into();
         let mut peers = HashMap::new();
         if path.exists() {
@@ -107,7 +124,15 @@ impl TrustStore {
                 peers.insert(peer.device_id, peer);
             }
         }
-        Ok(Self { path, peers })
+        Ok(Self {
+            path,
+            peers,
+            writer,
+            last_commit: 0,
+            mutation_seq: 0,
+            submitted_mutation_seq: 0,
+            last_submit_error: None,
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -128,6 +153,7 @@ impl TrustStore {
         peer.revoked |= was_revoked;
         peer.last_addrs = dedup_addrs(peer.last_addrs);
         self.peers.insert(peer.device_id, peer);
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
         self.save()
     }
 
@@ -148,6 +174,7 @@ impl TrustStore {
                 );
             }
         }
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
         self.save()
     }
 
@@ -162,6 +189,7 @@ impl TrustStore {
             && peer.revoked
         {
             peer.revoked = false;
+            self.mutation_seq = self.mutation_seq.wrapping_add(1);
             return self.save();
         }
         Ok(())
@@ -182,6 +210,7 @@ impl TrustStore {
         let mut addrs = vec![addr];
         addrs.extend(peer.last_addrs.iter().copied().filter(|existing| *existing != addr));
         peer.last_addrs = dedup_addrs(addrs);
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
         self.save()
     }
 
@@ -198,7 +227,7 @@ impl TrustStore {
         ids
     }
 
-    pub fn save(&self) -> Result<(), TransportError> {
+    pub fn save(&mut self) -> Result<(), TransportError> {
         let mut disk_peers: Vec<DiskPeer> = self
             .peers
             .values()
@@ -214,8 +243,71 @@ impl TrustStore {
         let disk = DiskFile { version: 1, peers: disk_peers };
         let bytes = serde_json::to_vec_pretty(&disk)
             .map_err(|e| TransportError::TrustStore(format!("serialize trust store: {e}")))?;
-        atomic_write(&self.path, &bytes)
-            .map_err(|e| TransportError::TrustStore(format!("write {}: {e}", self.path.display())))
+        match self.writer.write(&self.path, &bytes) {
+            Ok(version) => {
+                self.last_commit = version;
+                self.submitted_mutation_seq = self.mutation_seq;
+                self.last_submit_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.last_submit_error = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// 存在尚未被写盘器接受的内存变更或写盘线程存在未恢复错误时返回 `true`。
+    pub fn is_dirty(&self) -> bool {
+        self.submitted_mutation_seq < self.mutation_seq || self.writer.has_unrecovered_error()
+    }
+
+    /// 若存在未提交脏变更或上次写盘失败，则重新序列化完整当前快照提交；返回待确认句柄。
+    pub fn retry_if_dirty(&mut self) -> Result<Option<PendingTrustWrite>, TransportError> {
+        if self.is_dirty() {
+            self.save()?;
+            return Ok(Some(PendingTrustWrite { writer: self.writer.clone(), version: self.last_commit }));
+        }
+        if self.last_commit == 0 && self.mutation_seq == 0 {
+            return Ok(None);
+        }
+        Ok(Some(PendingTrustWrite { writer: self.writer.clone(), version: self.last_commit }))
+    }
+
+    /// 等待最近一次 `save` 的版本真正落盘；若提交本身失败则返回提交错误，绝不等待旧版本误报成功。
+    pub fn wait_committed(&self) -> Result<(), TransportError> {
+        let pending = self.pending_commit()?;
+        pending.wait()
+    }
+
+    /// 构造一个“在锁外等待版本落盘”的句柄；若最新变更尚未成功提交给写盘器，直接返回错误。
+    pub fn pending_commit(&self) -> Result<PendingTrustWrite, TransportError> {
+        if self.submitted_mutation_seq < self.mutation_seq {
+            let reason =
+                self.last_submit_error.clone().unwrap_or_else(|| "trust snapshot submission failed".to_string());
+            return Err(TransportError::TrustStore(reason));
+        }
+        Ok(PendingTrustWrite { writer: self.writer.clone(), version: self.last_commit })
+    }
+
+    /// 上次提交的版本号（用于测试与诊断）。
+    pub fn commit_version(&self) -> u64 {
+        self.last_commit
+    }
+
+    /// 等待此前提交的写入全部落盘（若仍有未提交脏变更则直接报错）。
+    pub fn flush(&self) -> Result<(), TransportError> {
+        if self.submitted_mutation_seq < self.mutation_seq {
+            let reason =
+                self.last_submit_error.clone().unwrap_or_else(|| "trust snapshot submission failed".to_string());
+            return Err(TransportError::TrustStore(reason));
+        }
+        self.writer.flush()
+    }
+
+    /// 把当前内存状态重新落盘一份快照（用于事件循环外的显式 flush 时机）。
+    pub fn save_snapshot(&mut self) -> Result<(), TransportError> {
+        self.save()
     }
 }
 
@@ -236,9 +328,24 @@ fn dedup_addrs(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
     out
 }
 
-/// 以「同目录临时文件 → `sync_all` → 原子 `rename`」方式落盘文件，避免断电或崩溃留下半截数据。
+fn replace_file(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
+    fs::rename(tmp_path, path)
+}
+
+/// 以「同目录临时文件 → `sync_all` → 原子 `rename`」方式落盘文件，避免断电或崩溃留下半截数据；
+/// 失败时保留旧文件并清理临时文件。
+///
+/// 两个平台都直接依赖标准库 `fs::rename` 的原子替换语义：Unix 为 `rename(2)`（原子覆盖已存在目标），
+/// Windows 上标准库实现调用 `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`（同样原子覆盖已存在目标）。
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    atomic_write_with_replace(path, bytes, replace_file)
+}
+
+/// 可注入替换步骤的原子写入实现（供测试模拟替换失败并验证旧文件完好、无 `.tmp` 残留）。
+pub fn atomic_write_with_replace<F>(path: &Path, bytes: &[u8], replace: F) -> std::io::Result<()>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     if let Some(parent) = path.parent()
@@ -265,14 +372,10 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     drop(tmp);
 
-    #[cfg(windows)]
-    {
-        // Windows 的 rename 不能覆盖已存在文件；先移走旧文件再替换。
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
+    if let Err(err) = replace(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    fs::rename(&tmp_path, path)?;
     #[cfg(unix)]
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -284,104 +387,5 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn temp_store_path(tag: &str) -> PathBuf {
-        static SEQ: AtomicU64 = AtomicU64::new(0);
-        let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("edgekvm-trust-{tag}-{}-{n}.json", std::process::id()))
-    }
-
-    fn peer(id: u8, addr: &str) -> TrustedPeer {
-        TrustedPeer {
-            device_id: DeviceId([id; 32]),
-            display_name: format!("device-{id}"),
-            last_addrs: vec![addr.parse().unwrap()],
-            paired_at_unix: 100,
-            revoked: false,
-        }
-    }
-
-    #[test]
-    fn persists_atomically_and_keeps_tombstone_until_re_pair() {
-        let path = temp_store_path("tombstone");
-        let mut store = TrustStore::open(&path).unwrap();
-        store.upsert_trusted(peer(1, "192.168.1.5:24800")).unwrap();
-        assert!(store.is_trusted(DeviceId([1; 32])));
-        assert_eq!(store.trusted_fingerprints(), vec![Fingerprint([1; 32])]);
-        assert!(path.exists());
-
-        let reopened = TrustStore::open(&path).unwrap();
-        assert!(reopened.is_trusted(DeviceId([1; 32])));
-
-        store.revoke(DeviceId([1; 32])).unwrap();
-        assert!(!store.is_trusted(DeviceId([1; 32])));
-        assert!(store.trusted_fingerprints().is_empty());
-
-        // 普通 upsert 不能静默复活墓碑。
-        store.upsert_trusted(peer(1, "192.168.1.9:24800")).unwrap();
-        assert!(!store.is_trusted(DeviceId([1; 32])));
-
-        store.clear_revocation_on_re_pair(DeviceId([1; 32])).unwrap();
-        assert!(store.is_trusted(DeviceId([1; 32])));
-
-        assert!(store.update_addrs_verified(DeviceId([1; 32]), "192.168.1.77:24800".parse().unwrap()).is_ok());
-        let p = store.peer(DeviceId([1; 32])).unwrap();
-        assert_eq!(p.last_addrs[0], "192.168.1.77:24800".parse().unwrap());
-        assert!(store.update_addrs_verified(DeviceId([9; 32]), "192.168.1.77:24800".parse().unwrap()).is_err());
-        let _ = fs::remove_file(&path);
-    }
-
-    #[test]
-    fn revoked_peer_address_cache_cannot_be_refreshed() {
-        let path = temp_store_path("revoked-addr");
-        let mut store = TrustStore::open(&path).unwrap();
-        store.upsert_trusted(peer(2, "192.168.1.6:24800")).unwrap();
-        store.revoke(DeviceId([2; 32])).unwrap();
-        assert!(store.update_addrs_verified(DeviceId([2; 32]), "192.168.1.8:24800".parse().unwrap()).is_err());
-        let _ = fs::remove_file(&path);
-    }
-
-    #[test]
-    fn poison_recovery_logs_warning_on_read_and_write() {
-        // 验证恢复分支确实记录 warn!，隔离使用捕获型 subscriber。
-        #[derive(Clone, Default)]
-        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
-        impl std::io::Write for SharedBuf {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = SharedBuf::default();
-        let writer_buf = buf.clone();
-        let make_writer = move || writer_buf.clone();
-        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(make_writer).finish();
-
-        let path = temp_store_path("poison-warn");
-        let mut store = TrustStore::open(&path).unwrap();
-        store.upsert_trusted(peer(4, "192.168.1.11:24800")).unwrap();
-        let trust: SharedTrustStore = Arc::new(RwLock::new(store));
-        let poison_target = trust.clone();
-        let _ = std::thread::spawn(move || {
-            let _guard = poison_target.write().unwrap();
-            panic!("intentional poison for warn log regression");
-        })
-        .join();
-        tracing::subscriber::with_default(subscriber, || {
-            assert!(read_trust_store(&trust).is_trusted(DeviceId([4; 32])));
-            write_trust_store(&trust).revoke(DeviceId([4; 32])).unwrap();
-        });
-        let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert!(
-            logs.contains("WARN") && logs.contains("poisoned"),
-            "expected poison recovery WARN logs, got: {logs:?}"
-        );
-        let _ = fs::remove_file(&path);
-    }
-}
+#[path = "trust_tests.rs"]
+mod tests;

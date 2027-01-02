@@ -116,6 +116,16 @@ impl PeerGroupEngine {
         Ok(vec![CoreAction::ApplyLocalClipboard { rev, owner, text, sha256 }])
     }
 
+    /// 本机剪贴板实际写入确认成功后调用：正式标记远端 offer 已应用。
+    pub fn on_remote_clipboard_apply_succeeded(&mut self, rev: u64, owner: DeviceId, sha256: [u8; 32]) {
+        self.clipboard.on_remote_apply_succeeded(rev, owner, sha256);
+    }
+
+    /// 本机剪贴板写入失败/被覆盖/被禁用跳过时调用：保留未应用状态，允许后续再次按需拉取。
+    pub fn on_remote_clipboard_apply_failed(&mut self, rev: u64, owner: DeviceId, sha256: [u8; 32]) {
+        self.clipboard.on_remote_apply_failed(rev, owner, sha256);
+    }
+
     /// 粘贴前或焦点切回本机时按需拉取远端剪贴板正文。
     pub fn request_clipboard_fetch(&mut self) -> Vec<CoreAction> {
         match self.clipboard.request_fetch_if_needed(self.switches.can_sync_clipboard()) {

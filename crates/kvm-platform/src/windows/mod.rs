@@ -27,8 +27,12 @@ mod capture_hooks;
 #[allow(unsafe_code)]
 mod capture_win32;
 #[cfg(target_os = "windows")]
+mod clipboard_client;
+#[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod clipboard_win32;
+#[cfg(target_os = "windows")]
+mod clipboard_worker;
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod display_win32;
@@ -39,7 +43,7 @@ mod injector_win32;
 #[cfg(target_os = "windows")]
 pub use capture_win32::WindowsEdgeCapture;
 #[cfg(target_os = "windows")]
-pub use clipboard_win32::WindowsTextClipboard;
+pub use clipboard_client::WindowsTextClipboard;
 #[cfg(target_os = "windows")]
 pub use display_win32::WindowsDisplayGroupProvider;
 #[cfg(target_os = "windows")]

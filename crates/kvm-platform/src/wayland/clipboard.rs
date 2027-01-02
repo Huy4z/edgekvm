@@ -72,6 +72,13 @@ impl TextClipboard for WaylandClipboard {
     fn set_max_bytes(&mut self, max_bytes: usize) {
         self.shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_max_bytes(max_bytes);
     }
+
+    fn max_bytes_updater(&self) -> Option<Arc<dyn Fn(usize) + Send + Sync>> {
+        let shared = self.shared.clone();
+        Some(Arc::new(move |max_bytes| {
+            shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_max_bytes(max_bytes);
+        }))
+    }
 }
 
 async fn run_clipboard_task(

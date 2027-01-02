@@ -1,25 +1,26 @@
-//! `DaemonRuntime` 的指令处理、核心动作落地、信任名单/连接池同步与原子持久化。
+//! `DaemonRuntime` 的指令处理、核心动作执行与非阻塞持久化确认入口。
+//!
+//! 并发纪律（H3）：
+//! - 事件循环内**绝不** `.await` 磁盘落盘确认：内存状态与 `PeerPool` 断开/拒绝立即生效；
+//! - 需要等待落盘确认的响应（移除设备、主动退群、审批入群）交给有界异步完成路径；
+//! - 持久化提交失败绝不吞掉或复用旧版本误报成功：保留 `TrustStore` 脏标记并如实透传错误；
+//! - 关停命令把 `reply` 交回 `run`，在完成全部 `flush` 后才回复并传播任何落盘失败。
 
 use std::collections::HashSet;
-use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
 use kvm_core::{ClipboardRejectReason, CoreAction, PeerDisconnectReason};
 use kvm_event::DeviceId;
-use kvm_layout::{ScreenId, world_to_screen_local};
-use kvm_platform::{
-    DisplayGroupProvider, EdgeInputCapture, GrabMask as PlatformGrabMask, InputInjector, TextClipboard,
-};
+use kvm_platform::{DisplayGroupProvider, EdgeInputCapture, GrabMask as PlatformGrabMask, InputInjector};
 use kvm_proto::Frame;
-use kvm_transport::{DisconnectReason, SendError, TrustedPeer, unix_now_secs};
+use kvm_transport::{DisconnectReason, SendError};
+use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
 use super::{DaemonRuntime, lock_trust_write};
-use crate::config::{DaemonStateFile, SavedWorkspaceLayout};
-use crate::daemon_clipboard::{spawn_reject_clipboard, spawn_serve_clipboard};
+use crate::daemon_clipboard::{ClipboardWriteJob, spawn_reject_clipboard, spawn_serve_clipboard};
 use crate::daemon_handle::DaemonCommand;
-use crate::daemon_pairing::parse_peer_addrs;
 use crate::daemon_state::{
     DaemonEvent, LayoutConflictSummary, PendingApprovalSummary, build_daemon_snapshot, build_workspace_snapshot,
     compute_local_edge_portals,
@@ -27,18 +28,18 @@ use crate::daemon_state::{
 
 const GRACEFUL_FLUSH_WAIT: Duration = Duration::from_millis(25);
 
-impl<D, C, I, B> DaemonRuntime<D, C, I, B>
+impl<D, C, I> DaemonRuntime<D, C, I>
 where
     D: DisplayGroupProvider,
     C: EdgeInputCapture,
     I: InputInjector,
-    B: TextClipboard,
 {
     pub(super) fn emit(&self, event: DaemonEvent) {
         let _ = self.events_tx.send(event);
     }
 
-    pub(super) async fn handle_command(&mut self, cmd: DaemonCommand) -> bool {
+    /// 处理一条控制指令；若为关停指令则返回调用方 `reply` 通道，由 `run` 在 `flush` 后回复。
+    pub(super) async fn handle_command(&mut self, cmd: DaemonCommand) -> Option<oneshot::Sender<anyhow::Result<()>>> {
         let now = Instant::now();
         match cmd {
             DaemonCommand::Snapshot { reply } => {
@@ -69,20 +70,19 @@ where
                 let _ = reply.send(self.pairing.respond(session_id, accept));
             }
             DaemonCommand::ApprovePendingPeer { device_id, accept, reply } => {
-                let res = if accept {
+                if accept {
                     let actions = self.engine.approve_pending_peer(device_id);
-                    self.sync_membership_to_transport();
+                    let persist = self.sync_membership_to_transport();
                     self.apply_actions(actions, now).await;
                     self.persist_state();
                     self.emit(DaemonEvent::StateChanged);
-                    Ok(())
+                    self.spawn_reply_after_trust_persist(persist, reply);
                 } else if self.engine.reject_pending_peer(&device_id) {
                     self.emit(DaemonEvent::StateChanged);
-                    Ok(())
+                    let _ = reply.send(Ok(()));
                 } else {
-                    Err(anyhow!("pending peer not found"))
-                };
-                let _ = reply.send(res);
+                    let _ = reply.send(Err(anyhow!("pending peer not found")));
+                }
             }
             DaemonCommand::DragDevice { device_id, x, y, reply } => {
                 let res = match self.engine.drag_device(&device_id, x, y) {
@@ -100,27 +100,29 @@ where
             DaemonCommand::RemoveDevice { device_id, reply } => {
                 let actions = self.engine.remove_device(device_id, now);
                 self.apply_actions(actions, now).await;
-                self.sync_membership_to_transport();
+                let persist = self.sync_membership_to_transport();
                 self.sync_edge_portals();
                 self.persist_state();
                 self.emit(DaemonEvent::StateChanged);
-                let _ = reply.send(Ok(()));
+                // 内存撤销与 PeerPool 断连已立即生效；仅落盘确认在事件循环外异步完成。
+                self.spawn_reply_after_trust_persist(persist, reply);
             }
             DaemonCommand::SelfLeave { reply } => {
                 let actions = self.engine.self_leave(now);
                 self.apply_actions(actions, now).await;
-                self.sync_membership_to_transport();
+                let persist = self.sync_membership_to_transport();
                 let escape = self.engine.emergency_escape(now);
                 self.apply_actions(escape, now).await;
                 let _ = self.platform.injector.release_all();
                 self.sync_edge_portals();
                 self.persist_state();
                 self.emit(DaemonEvent::StateChanged);
-                let _ = reply.send(Ok(()));
+                self.spawn_reply_after_trust_persist(persist, reply);
             }
             DaemonCommand::PatchSwitches { patch, reply } => {
                 let next = patch.apply_to(self.engine.switches());
                 self.pairing.set_allow_discovery_and_pairing(next.allow_discovery_and_pairing);
+                self.clipboard.set_sync_enabled(next.can_sync_clipboard());
                 let actions = self.engine.set_switches(next, now);
                 self.apply_actions(actions, now).await;
                 self.sync_edge_portals();
@@ -148,7 +150,8 @@ where
                 if let Some(max_bytes) = patch.clipboard_max_bytes {
                     self.engine.set_clipboard_max_bytes(max_bytes);
                     self.pool.set_max_clipboard_bytes(max_bytes);
-                    self.platform.clipboard.set_max_bytes(max_bytes);
+                    // 原子配置更新：绝不跨慢写入等待后端锁。
+                    self.clipboard.set_max_bytes(max_bytes);
                 }
                 if !actions.is_empty() {
                     self.apply_actions(actions, now).await;
@@ -176,11 +179,10 @@ where
                 let _ = reply.send(Ok(()));
             }
             DaemonCommand::Shutdown { reply } => {
-                let _ = reply.send(Ok(()));
-                return true;
+                return Some(reply);
             }
         }
-        false
+        None
     }
 
     pub(super) async fn apply_actions(&mut self, actions: Vec<CoreAction>, now: Instant) {
@@ -212,11 +214,18 @@ where
                 CoreAction::SetGrab(mask) => {
                     let next = PlatformGrabMask { pointer: mask.pointer, keyboard: mask.keyboard };
                     let prev_pointer = self.last_grab.pointer;
-                    if let Err(err) = self.platform.capture.set_grab_mask(next) {
-                        warn!(?next, error = %err, "failed to update grab mask");
+                    match self.platform.capture.set_grab_mask(next) {
+                        Ok(()) => {
+                            self.last_grab = next;
+                        }
+                        Err(err) => {
+                            warn!(?next, error = %err, "failed to update grab mask; retaining previous grab state");
+                            if !next.is_any() {
+                                self.last_grab = PlatformGrabMask::NONE;
+                            }
+                        }
                     }
-                    self.last_grab = next;
-                    if prev_pointer && !next.pointer {
+                    if prev_pointer && !self.last_grab.pointer {
                         let (screen_id, lx, ly) = self.local_return_position();
                         if let Err(err) = self.platform.capture.release_to_local(&screen_id, lx, ly) {
                             debug!(%screen_id, lx, ly, error = %err, "release_to_local failed");
@@ -260,18 +269,13 @@ where
                 CoreAction::RejectClipboard { to, rev, reason } => {
                     spawn_reject_clipboard(self.pool.clone(), to, rev, reason, self.clipboard_tx.clone());
                 }
-                CoreAction::ApplyLocalClipboard { rev, owner, text, .. } => {
+                CoreAction::ApplyLocalClipboard { rev, owner, text, sha256 } => {
                     let byte_len = text.len();
-                    if let Err(err) = self.platform.clipboard.write_text(&text).await {
-                        warn!(rev, ?owner, error = %err, "failed to write synced clipboard text");
-                    } else {
-                        self.emit(DaemonEvent::ClipboardSynced { rev, owner, byte_len });
-                    }
+                    self.clipboard.submit_write(ClipboardWriteJob { rev, owner, sha256, byte_len, text });
                 }
             }
         }
 
-        // 若本批动作同时对某设备发了帧（如 MembershipSync）又紧接着断连，给写任务留出短暂冲刷窗口。
         if disconnects.iter().any(|(peer, _)| sent_peers.contains(peer)) {
             tokio::time::sleep(GRACEFUL_FLUSH_WAIT).await;
         }
@@ -281,9 +285,12 @@ where
                 | PeerDisconnectReason::SelfLeft
                 | PeerDisconnectReason::Untrusted
                 | PeerDisconnectReason::PendingApproval => {
+                    // 立即更新内存撤销状态并断开连接，绝不等待磁盘落盘。
                     if reason == PeerDisconnectReason::Revoked {
                         let mut store = lock_trust_write(&self.trust);
-                        let _ = store.revoke(peer);
+                        if let Err(err) = store.revoke(peer) {
+                            warn!(?peer, error = %err, "failed to enqueue trust revocation; dirty flag retained");
+                        }
                     }
                     self.pool.revoke_peer(peer);
                 }
@@ -305,84 +312,6 @@ where
         }
     }
 
-    /// 把 `PeerGroupEngine::membership` 同步到 `TrustStore` 与 `PeerPool`（包含新增信任、地址更新与撤销墓碑）。
-    pub(super) fn sync_membership_to_transport(&mut self) {
-        if self.engine.membership().is_revoked(&self.local_id) {
-            let all_known: Vec<DeviceId> = {
-                let mut store = lock_trust_write(&self.trust);
-                let ids: Vec<DeviceId> = store.peers().map(|p| p.device_id).collect();
-                for &peer in &ids {
-                    if store.is_trusted(peer) {
-                        let _ = store.revoke(peer);
-                    }
-                }
-                ids
-            };
-            for peer in all_known {
-                self.pool.revoke_peer(peer);
-            }
-            for peer in self.pool.connected_peers() {
-                self.pool.revoke_peer(peer.device_id);
-            }
-            return;
-        }
-
-        let mut pool_revokes: Vec<DeviceId> = Vec::new();
-        let mut pool_upserts: Vec<(DeviceId, Vec<SocketAddr>)> = Vec::new();
-        {
-            let mut store = lock_trust_write(&self.trust);
-            for member in self.engine.membership().members() {
-                if member.device_id == self.local_id {
-                    continue;
-                }
-                if member.revoked {
-                    if store.is_trusted(member.device_id) {
-                        let _ = store.revoke(member.device_id);
-                    }
-                    pool_revokes.push(member.device_id);
-                    continue;
-                }
-
-                let mut addrs: Vec<SocketAddr> = parse_peer_addrs(&member.last_addrs);
-                let existing = store.peer(member.device_id).cloned();
-                if let Some(ref record) = existing {
-                    for addr in &record.last_addrs {
-                        if !addrs.contains(addr) {
-                            addrs.push(*addr);
-                        }
-                    }
-                }
-                let unchanged = existing.as_ref().is_some_and(|record| {
-                    !record.revoked && record.display_name == member.display_name && record.last_addrs == addrs
-                });
-                if !unchanged {
-                    let was_revoked = existing.as_ref().is_some_and(|record| record.revoked);
-                    if was_revoked {
-                        let _ = store.clear_revocation_on_re_pair(member.device_id);
-                    }
-                    let paired_at_unix = existing
-                        .as_ref()
-                        .filter(|record| !record.revoked)
-                        .map_or_else(unix_now_secs, |record| record.paired_at_unix);
-                    let _ = store.upsert_trusted(TrustedPeer {
-                        device_id: member.device_id,
-                        display_name: member.display_name.clone(),
-                        last_addrs: addrs.clone(),
-                        paired_at_unix,
-                        revoked: false,
-                    });
-                }
-                pool_upserts.push((member.device_id, addrs));
-            }
-        }
-        for peer in pool_revokes {
-            self.pool.revoke_peer(peer);
-        }
-        for (peer, addrs) in pool_upserts {
-            self.pool.upsert_trusted_peer(peer, addrs);
-        }
-    }
-
     pub(super) fn sync_edge_portals(&mut self) {
         let next = compute_local_edge_portals(
             self.engine.workspace(),
@@ -396,57 +325,5 @@ where
             }
             self.last_edge_portals = next;
         }
-    }
-
-    pub(super) fn persist_state(&self) {
-        let r = self.engine.routing();
-        let state = DaemonStateFile {
-            version: 1,
-            display_name: self.config.display_name.clone(),
-            switches: self.engine.switches(),
-            focus_mode: r.focus_mode,
-            focus_locked: r.focus_locked,
-            edge_buffer: r.edge_buffer,
-            edge_buffer_threshold: r.edge_buffer_threshold,
-            shortcut_move_cursor: r.shortcut_move_cursor,
-            clipboard_max_bytes: self.engine.clipboard().max_bytes(),
-            layout: Some(SavedWorkspaceLayout::from_workspace(self.engine.workspace())),
-        };
-        if let Err(err) = state.save_atomic(&self.config.state_path()) {
-            warn!(error = %err, "failed to persist daemon_state.json");
-        }
-    }
-
-    pub(super) fn local_return_position(&self) -> (ScreenId, i32, i32) {
-        let r = self.engine.routing();
-        let ws = self.engine.workspace();
-        if let Some(group) = ws.group(&self.local_id)
-            && let Some((ox, oy)) = ws.placement_xy(&self.local_id)
-            && let Some((lx, ly)) =
-                world_to_screen_local(group, ox, oy, &r.pointer_screen, r.pointer_xy.0, r.pointer_xy.1)
-        {
-            return (r.pointer_screen.clone(), lx, ly);
-        }
-        (r.pointer_screen.clone(), r.pointer_xy.0, r.pointer_xy.1)
-    }
-
-    pub(super) fn broadcast_layout_digest(&self) {
-        let digest = Frame::LayoutDigest {
-            rev: self.engine.workspace().layout.rev,
-            author_id: self.engine.workspace().layout.author_id,
-            sha256: kvm_core::compute_layout_digest(&self.engine.workspace().layout),
-        };
-        for peer in self.engine.connected_peers() {
-            let _ = self.pool.try_send(peer, digest.clone());
-        }
-    }
-
-    pub(super) async fn shutdown_cleanup(&mut self) {
-        let now = Instant::now();
-        let escape = self.engine.emergency_escape(now);
-        self.apply_actions(escape, now).await;
-        let _ = self.platform.capture.set_grab_mask(PlatformGrabMask::NONE);
-        let _ = self.platform.injector.release_all();
-        self.persist_state();
     }
 }

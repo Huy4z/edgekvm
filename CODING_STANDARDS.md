@@ -25,7 +25,7 @@
 - **信任准入（ADR-0001）**：未鉴权局域网 UDP 发现报文只能作为拨号候选地址，绝不能直接覆写 `TrustStore` 的已验证地址缓存；撤销清除（`clear_revocation_on_re_pair`）只允许在真实 6 位**配对码**握手完成，或收到已鉴权群内可信设备同步的重新配对记录且经本机准入策略/人工审批通过后触发。
 - **防卡键不变量（ADR-0003）**：任何断线、心跳超时、抢占、本地动手收回、会话重置或逃生热键（`LeftCtrl + LeftAlt + Backspace`）路径，都必须按来源设备全量释放 `KeyGuard` 中已按下的按键与鼠标按钮。
 - **本机控制接口（ADR-0004）**：仅允许绑定回环地址（`127.0.0.1` / `[::1]`），强制一次性随机口令、`Host`/`Origin`/`Referer` 校验、防点击劫持响应头（`frame-ancestors 'none'`、`X-Frame-Options: DENY`、`X-Content-Type-Options: nosniff`），拒绝重复关键 HTTP 头与 `Transfer-Encoding` 走私；日志与 `Debug` 输出绝不打印明文口令。
-- **Win32 `unsafe` 边界**：`unsafe` 仅允许存在于 `crates/kvm-platform/src/windows/` 的 5 个 FFI 适配模块中，新增或修改的 `unsafe` 块必须写清 `// SAFETY:` 不变量；存量 Win32 FFI 模块的 123 行 `unsafe` 逐块补齐 `// SAFETY:` 归入二期 Follow-up Issue 跟踪收口；UIPI 注入失败保持有界重试并返回 `PermissionDenied`。
+- **Win32 `unsafe` 边界**：`unsafe` 仅允许存在于 `crates/kvm-platform/src/windows/` 的 5 个 Win32 FFI 适配模块（`capture_hooks.rs`、`capture_win32.rs`、`clipboard_win32.rs`、`display_win32.rs`、`injector_win32.rs`）中，**每一个** `unsafe` 块与 `unsafe fn` 都必须带具体、准确的 `// SAFETY:` 不变量说明（指针生命周期、线程归属、缓冲区大小、所有权转移或 FFI 前置条件），严禁空话；`clipboard_logic.rs`、`clipboard_client.rs`、`clipboard_worker.rs` 等跨平台纯逻辑/编排子模块保持零 `unsafe`。UIPI 注入失败保持有界重试并返回 `PermissionDenied`。
 
 ## 5. 内嵌控制界面（`ui/`）
 

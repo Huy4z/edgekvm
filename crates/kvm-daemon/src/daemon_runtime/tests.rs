@@ -18,9 +18,11 @@ use kvm_transport::{
 };
 use tokio::sync::{broadcast, mpsc};
 
-use super::{DaemonRuntime, DaemonRuntimeInit, PlatformBundle, lock_trust_read};
+use super::{DaemonRuntime, DaemonRuntimeInit, RuntimePlatform, lock_trust_read};
 use crate::config::DaemonConfig;
+use crate::daemon_clipboard::ClipboardBackend;
 use crate::daemon_pairing::PairingManager;
+use crate::persist::StatePersister;
 
 fn test_temp_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -31,12 +33,7 @@ fn test_temp_dir(tag: &str) -> PathBuf {
 async fn build_test_runtime(
     tag: &str,
     peers: &[DeviceId],
-) -> (
-    DaemonRuntime<NullDisplayGroup, NullCapture, MockInputInjector, NullClipboard>,
-    SharedTrustStore,
-    MockInputInjector,
-    PathBuf,
-) {
+) -> (DaemonRuntime<NullDisplayGroup, NullCapture, MockInputInjector>, SharedTrustStore, MockInputInjector, PathBuf) {
     let local_id_obj = Identity::generate().unwrap();
     let local_id = local_id_obj.fingerprint.device_id();
     let dir = test_temp_dir(tag);
@@ -99,22 +96,23 @@ async fn build_test_runtime(
         pairing_tx,
     );
     let injector = MockInputInjector::new();
+    let config = DaemonConfig::new(&dir, "Local");
+    let persister = StatePersister::spawn(config.state_path()).unwrap();
+    let (clipboard_actor_tx, _clipboard_actor_rx) = mpsc::channel(16);
+    let clipboard = ClipboardBackend::spawn(NullClipboard, config.clipboard_max_bytes, true, clipboard_actor_tx);
     let rt = DaemonRuntime::new(DaemonRuntimeInit {
-        config: DaemonConfig::new(&dir, "Local"),
+        config,
         local_id,
         engine,
         pool,
         trust: trust.clone(),
         discovery,
-        platform: PlatformBundle {
-            display: NullDisplayGroup,
-            capture: NullCapture,
-            injector: injector.clone(),
-            clipboard: NullClipboard,
-        },
+        platform: RuntimePlatform { display: NullDisplayGroup, capture: NullCapture, injector: injector.clone() },
+        clipboard,
         pairing,
         clipboard_tx,
         events_tx,
+        persister,
         started_at: now,
     });
     (rt, trust, injector, dir)

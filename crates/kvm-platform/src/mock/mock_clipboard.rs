@@ -21,6 +21,17 @@ struct ClipboardState {
     writes: Vec<WriteRecord>,
     self_write_marker: Option<u64>,
     max_bytes: Option<usize>,
+    /// 测试可控的写盘闸门：非 `None` 时 `write_text` 阻塞直到该信号量放行。
+    slow_write: Option<Arc<tokio::sync::Semaphore>>,
+    /// 记录已进入 `write_text` 闸门的次数，供测试用真实屏障确认写入已开始。
+    writes_started: usize,
+    write_started_notify: Arc<tokio::sync::Notify>,
+    /// 记录已完成（成功/失败）与被取消的 `write_text` 次数，供测试用确定性事件替代固定睡眠。
+    writes_finished: usize,
+    writes_cancelled: usize,
+    write_done_notify: Arc<tokio::sync::Notify>,
+    /// 注入下一次 `write_text` 失败（测试写入失败后保留未应用状态可重拉）。
+    fail_next_write: Option<String>,
 }
 
 pub struct MockTextClipboard {
@@ -46,8 +57,20 @@ impl MockTextClipboard {
 
     fn build(initial: Option<String>) -> (Self, MockTextClipboardHandle) {
         let sequence = u64::from(initial.is_some());
-        let state =
-            ClipboardState { current: initial, sequence, writes: Vec::new(), self_write_marker: None, max_bytes: None };
+        let state = ClipboardState {
+            current: initial,
+            sequence,
+            writes: Vec::new(),
+            self_write_marker: None,
+            max_bytes: None,
+            slow_write: None,
+            writes_started: 0,
+            write_started_notify: Arc::new(tokio::sync::Notify::new()),
+            writes_finished: 0,
+            writes_cancelled: 0,
+            write_done_notify: Arc::new(tokio::sync::Notify::new()),
+            fail_next_write: None,
+        };
         let shared = Arc::new(Mutex::new(state));
         let (tx, rx) = mpsc::channel(64);
         (Self { shared: shared.clone(), rx }, MockTextClipboardHandle { shared, tx })
@@ -55,6 +78,80 @@ impl MockTextClipboard {
 }
 
 impl MockTextClipboardHandle {
+    /// 让后续 `write_text` 阻塞直到 `release_slow_write` 被调用（模拟慢 Win32 剪贴板写入）。
+    pub fn make_writes_slow(&self, permits: usize) {
+        self.shared.lock().unwrap().slow_write = Some(Arc::new(tokio::sync::Semaphore::new(permits)));
+    }
+
+    /// 关闭慢写入闸门并放行已在闸门内等待的写入（后续写入立即完成）。
+    pub fn clear_slow_writes(&self) {
+        if let Some(sem) = self.shared.lock().unwrap().slow_write.take() {
+            sem.close();
+        }
+    }
+
+    /// 注入下一次 `write_text` 返回 `PlatformError::Io` 错误。
+    pub fn fail_next_write(&self, reason: impl Into<String>) {
+        self.shared.lock().unwrap().fail_next_write = Some(reason.into());
+    }
+
+    /// 等待至少 `expected_count` 次 `write_text` 真正进入后端（真实写入屏障）。
+    pub async fn wait_write_started(&self, expected_count: usize) {
+        loop {
+            let notify = {
+                let st = self.shared.lock().unwrap();
+                if st.writes_started >= expected_count {
+                    return;
+                }
+                st.write_started_notify.clone()
+            };
+            notify.notified().await;
+        }
+    }
+
+    pub fn writes_started(&self) -> usize {
+        self.shared.lock().unwrap().writes_started
+    }
+
+    /// 等待至少 `expected_count` 次 `write_text` 执行完毕（成功或失败）。
+    pub async fn wait_write_finished(&self, expected_count: usize) {
+        loop {
+            let notify = {
+                let st = self.shared.lock().unwrap();
+                if st.writes_finished >= expected_count {
+                    return;
+                }
+                st.write_done_notify.clone()
+            };
+            notify.notified().await;
+        }
+    }
+
+    /// 等待至少 `expected_count` 次在途 `write_text` 被取消（future 被 drop）。
+    pub async fn wait_write_cancelled(&self, expected_count: usize) {
+        loop {
+            let notify = {
+                let st = self.shared.lock().unwrap();
+                if st.writes_cancelled >= expected_count {
+                    return;
+                }
+                st.write_done_notify.clone()
+            };
+            notify.notified().await;
+        }
+    }
+
+    /// 放行一个被 `make_writes_slow` 阻塞的写入。
+    pub fn release_slow_write(&self) {
+        if let Some(sem) = &self.shared.lock().unwrap().slow_write {
+            sem.add_permits(1);
+        }
+    }
+
+    pub fn pending_slow_writes(&self) -> usize {
+        self.shared.lock().unwrap().slow_write.as_ref().map_or(0, |sem| sem.available_permits())
+    }
+
     pub fn max_bytes(&self) -> Option<usize> {
         self.shared.lock().unwrap().max_bytes
     }
@@ -111,15 +208,56 @@ impl TextClipboard for MockTextClipboard {
     }
 
     async fn write_text(&mut self, text: &str) -> Result<(), PlatformError> {
+        struct CancelGuard {
+            shared: Arc<Mutex<ClipboardState>>,
+            completed: bool,
+        }
+        impl Drop for CancelGuard {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let notify = {
+                        let mut st = self.shared.lock().unwrap();
+                        st.writes_cancelled += 1;
+                        st.write_done_notify.clone()
+                    };
+                    notify.notify_waiters();
+                }
+            }
+        }
+        let mut guard = CancelGuard { shared: self.shared.clone(), completed: false };
+        let (gate, notify) = {
+            let mut st = self.shared.lock().unwrap();
+            st.writes_started += 1;
+            (st.slow_write.clone(), st.write_started_notify.clone())
+        };
+        notify.notify_waiters();
+        if let Some(sem) = gate {
+            // 模拟慢 Win32 剪贴板写入：获取许可前一直挂起。
+            let _ = sem.acquire().await;
+        }
         let text = text.to_owned();
-        let mut shared = self.shared.lock().unwrap();
-        shared.sequence = shared.sequence.saturating_add(1);
-        let sequence = shared.sequence;
-        shared.current = Some(text.clone());
-        shared.writes.push(WriteRecord { text, sequence, self_write: true });
-        shared.self_write_marker = Some(sequence);
-        // 本机写入会触发系统剪贴板通知，但已被写入标记内部抑制，不进入外部变化流。
-        Ok(())
+        let (res, done_notify) = {
+            let mut shared = self.shared.lock().unwrap();
+            let done_notify = shared.write_done_notify.clone();
+            shared.writes_finished += 1;
+            if let Some(reason) = shared.fail_next_write.take() {
+                (Err(PlatformError::Io(std::io::Error::other(reason))), done_notify)
+            } else if let Some(max_bytes) = shared.max_bytes
+                && text.len() > max_bytes
+            {
+                (Err(PlatformError::ClipboardTooLarge { byte_len: text.len(), max_bytes }), done_notify)
+            } else {
+                shared.sequence = shared.sequence.saturating_add(1);
+                let sequence = shared.sequence;
+                shared.current = Some(text.clone());
+                shared.writes.push(WriteRecord { text, sequence, self_write: true });
+                shared.self_write_marker = Some(sequence);
+                (Ok(()), done_notify)
+            }
+        };
+        guard.completed = true;
+        done_notify.notify_waiters();
+        res
     }
 
     async fn next_change(&mut self) -> Result<ClipboardChange, PlatformError> {
@@ -128,6 +266,13 @@ impl TextClipboard for MockTextClipboard {
 
     fn set_max_bytes(&mut self, max_bytes: usize) {
         self.shared.lock().unwrap().max_bytes = Some(max_bytes);
+    }
+
+    fn max_bytes_updater(&self) -> Option<Arc<dyn Fn(usize) + Send + Sync>> {
+        let shared = self.shared.clone();
+        Some(Arc::new(move |max_bytes| {
+            shared.lock().unwrap().max_bytes = Some(max_bytes);
+        }))
     }
 }
 

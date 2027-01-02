@@ -205,6 +205,11 @@ pub async fn cmd_run(
     let mut cfg = DaemonConfig::new(config_dir, display_name);
     cfg.bind_addr = bind.to_string();
 
+    #[cfg(target_os = "windows")]
+    let initial_clipboard_max = kvm_daemon::DaemonStateFile::load_or_default(&cfg.state_path(), &cfg.display_name)
+        .map(|state| state.clipboard_max_bytes)
+        .unwrap_or(cfg.clipboard_max_bytes);
+
     #[cfg(target_os = "linux")]
     let platform = {
         let id = Identity::load_or_generate(config_dir)?;
@@ -230,13 +235,16 @@ pub async fn cmd_run(
     };
     #[cfg(target_os = "windows")]
     let platform = {
+        use kvm_platform::TextClipboard;
         use kvm_platform::windows::{
             WindowsDisplayGroupProvider, WindowsEdgeCapture, WindowsInputInjector, WindowsTextClipboard,
         };
         let display = WindowsDisplayGroupProvider::open()?;
         let capture = WindowsEdgeCapture::open()?;
         let injector = WindowsInputInjector::open()?;
-        let clipboard = WindowsTextClipboard::open()?;
+        let mut clipboard = WindowsTextClipboard::open()?;
+        // 启动时先把持久化配置中的剪贴板上限同步到平台剪贴板（运行时变更由内核 `UpdateRouting` 同步）。
+        clipboard.set_max_bytes(initial_clipboard_max);
         info!("Windows platform backend ready");
         PlatformBundle { display, capture, injector, clipboard }
     };

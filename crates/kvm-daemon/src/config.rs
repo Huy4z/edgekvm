@@ -284,6 +284,7 @@ mod tests {
 
     use super::*;
     use kvm_layout::{Screen, ScreenId, ScreenKind};
+    use kvm_transport::atomic_write_with_replace;
 
     fn temp_dir(tag: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -348,6 +349,43 @@ mod tests {
         assert!(!restored_ws.group(&dev_b).unwrap().online, "restored peer starts as offline placeholder");
         assert_eq!(restored_ws.anchor_for(&dev_b, "main:0,0,1920,1080"), Some((1920, 0)));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_replace_over_existing_target_keeps_previous_on_failure_and_cleans_temp() {
+        let dir = temp_dir("replace");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(DAEMON_STATE_FILE);
+        let a = DaemonStateFile::default_for("first");
+        let b = DaemonStateFile::default_for("second");
+        a.save_atomic(&path).unwrap();
+        // 覆盖已存在的目标文件必须成功（不再先删旧文件）。
+        b.save_atomic(&path).unwrap();
+        let original_bytes = fs::read(&path).unwrap();
+        let loaded = DaemonStateFile::load_or_default(&path, "ignored").unwrap();
+        assert_eq!(loaded.display_name, "second");
+
+        // 在同一个已存在目标文件上注入替换失败：验证原内容完好且不残留 .tmp 文件。
+        let err = atomic_write_with_replace(&path, b"corrupted-replacement", |tmp, dst| {
+            assert!(tmp.exists(), "temp file must be created and synced before replace");
+            assert_eq!(dst, path.as_path(), "failure must be injected on the exact existing target file");
+            Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "simulated rename failure"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            original_bytes,
+            "existing target file must stay intact on replace failure"
+        );
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "failed replace must clean temp files, got {leftovers:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

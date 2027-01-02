@@ -96,6 +96,34 @@ impl UinputDevices {
     }
 }
 
+impl UinputDevices {
+    /// 抬起指定虚拟设备上仍按住的键与鼠标按钮（复合设备本地回注逃生/释放时使用）。
+    /// 传入的键码范围与 `emit` 相同：键盘 `1..=248`、鼠标按钮 `0x110..=0x117`。
+    pub(crate) fn release_held(&mut self, keys: &[u16], buttons: &[u16]) -> Result<(), PlatformError> {
+        let mut first_err: Option<PlatformError> = None;
+        for &code in keys {
+            if (1..=248).contains(&code)
+                && let Err(e) = self.emit(InputEvent::Key { code, pressed: false })
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        for &button in buttons {
+            if (0x110..=0x117).contains(&button)
+                && let Err(e) = self.emit(InputEvent::MouseButton { button, pressed: false })
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
 fn map_uinput_err(e: std::io::Error) -> PlatformError {
     if e.kind() == ErrorKind::PermissionDenied {
         PlatformError::PermissionDenied { path: "/dev/uinput".into(), hint: UINPUT_HINT }

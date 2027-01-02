@@ -33,6 +33,7 @@ mod slow_channel;
 mod tls;
 mod transport_trait;
 mod trust;
+mod trust_writer;
 
 pub use channel::{
     DEFAULT_RECV_QUEUE, DEFAULT_SEND_QUEUE, DEFAULT_WRITE_BATCH_BYTES, PeerLink, PeerLinkConfig, PeerLinkReceiver,
@@ -78,9 +79,12 @@ pub use transport_trait::{
     AcceptedPairing, AcceptedTransport, PairingBackend, PairingListener as PairingListenerTrait, PairingTransport,
     PeerTransport, TransportBackend, TransportContext, TransportListener, TrustedSet,
 };
+#[cfg(any(test, feature = "test-utils"))]
+pub use trust::atomic_write_with_replace;
 pub use trust::{
     SharedTrustStore, TrustStore, TrustedPeer, atomic_write, read_trust_store, unix_now_secs, write_trust_store,
 };
+pub use trust_writer::{AsyncTrustWriter, PendingTrustWrite, SyncTrustWriter, TrustCommit, TrustWriter};
 
 use thiserror::Error;
 

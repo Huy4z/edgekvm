@@ -82,6 +82,7 @@ pub struct ClipboardState {
     latest_remote: Option<ClipboardOfferMeta>,
     remote_fetch_pending: bool,
     remote_applied: bool,
+    pending_apply: Option<(u64, DeviceId, [u8; 32])>,
     local_write_marker: Option<[u8; 32]>,
     recent_applied: VecDeque<[u8; 32]>,
     last_observed_local_sha256: Option<[u8; 32]>,
@@ -102,6 +103,7 @@ impl ClipboardState {
             latest_remote: None,
             remote_fetch_pending: false,
             remote_applied: false,
+            pending_apply: None,
             local_write_marker: None,
             recent_applied: VecDeque::new(),
             last_observed_local_sha256: None,
@@ -168,6 +170,7 @@ impl ClipboardState {
         self.last_observed_local_sha256 = Some(sha256);
         self.remote_applied = true;
         self.remote_fetch_pending = false;
+        self.pending_apply = None;
         LocalClipboardOutcome::EmitOffer(meta)
     }
 
@@ -211,6 +214,9 @@ impl ClipboardState {
             return None;
         }
         let offer = self.latest_remote?;
+        if self.pending_apply.is_some_and(|(rev, owner, _)| rev == offer.rev && owner == offer.owner) {
+            return None;
+        }
         if offer.byte_len as usize > self.max_bytes {
             return None;
         }
@@ -227,7 +233,7 @@ impl ClipboardState {
         self.remote_fetch_pending = false;
     }
 
-    /// 慢通道收到远端剪贴板正文后登记两层防回环并返回内容指纹；`Ok(None)` 表示已关闭同步。
+    /// 慢通道收到远端剪贴板正文后登记两层防回环并标记在途写入；仅在实际写入确认成功后才标记为已应用。
     pub fn on_remote_text_received(
         &mut self,
         rev: u64,
@@ -246,11 +252,45 @@ impl ClipboardState {
         self.lamport_rev = self.lamport_rev.max(rev);
         self.local_write_marker = Some(sha256);
         self.record_recent_fingerprint(sha256);
+        self.pending_apply = Some((rev, owner, sha256));
+        Ok(Some(sha256))
+    }
+
+    /// 本机剪贴板实际写入成功后调用：确认 `remote_applied` 与最近观察指纹，阻止重复拉取。
+    pub fn on_remote_apply_succeeded(&mut self, rev: u64, owner: DeviceId, sha256: [u8; 32]) {
+        if self.pending_apply.is_some_and(|(r, o, _)| r == rev && o == owner) {
+            self.pending_apply = None;
+        }
         self.last_observed_local_sha256 = Some(sha256);
+        self.record_recent_fingerprint(sha256);
         if self.latest_remote.is_some_and(|r| r.rev == rev && r.owner == owner) {
             self.remote_applied = true;
         }
-        Ok(Some(sha256))
+    }
+
+    /// 本机剪贴板写入失败、被覆盖或因关闭同步跳过时调用：不标记为已应用，允许后续按需重拉；
+    /// 仅当 `(rev, owner)` 匹配当前 `latest_remote` 时才复位 `remote_fetch_pending`，
+    /// 防止旧版本的延迟 `WriteSkipped` 误清更新版本的在途拉取标记。
+    pub fn on_remote_apply_failed(&mut self, rev: u64, owner: DeviceId, sha256: [u8; 32]) {
+        let matches_pending = self.pending_apply.is_some_and(|(r, o, _)| r == rev && o == owner);
+        let matches_latest = self.latest_remote.is_some_and(|r| r.rev == rev && r.owner == owner);
+        if matches_pending {
+            self.pending_apply = None;
+        }
+        if matches_latest {
+            self.remote_fetch_pending = false;
+        }
+        let still_inflight_same = self.pending_apply.is_some_and(|(_, _, s)| s == sha256);
+        if !still_inflight_same {
+            if self.local_write_marker == Some(sha256) {
+                self.local_write_marker = None;
+            }
+            if self.last_observed_local_sha256 != Some(sha256)
+                && let Some(pos) = self.recent_applied.iter().position(|existing| existing == &sha256)
+            {
+                self.recent_applied.remove(pos);
+            }
+        }
     }
 
     /// 校验是否可为对端提供指定版本的本机剪贴板正文。

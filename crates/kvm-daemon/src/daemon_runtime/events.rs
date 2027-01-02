@@ -1,4 +1,7 @@
 //! `DaemonRuntime` 的平台、网络、配对、文本剪贴板与发现寻回事件处理器。
+//!
+//! 热路径纪律：所有事件处理器绝不 `.await` 磁盘落盘确认；普通已验证地址刷新仅入队不等待写盘；
+//! 配对完成交由有界异步任务在落盘真正成功后才发出 `PairingCompleted`。
 
 use std::net::SocketAddr;
 use std::time::Instant;
@@ -6,16 +9,14 @@ use std::time::Instant;
 use kvm_core::{LocalClipboardOutcome, PeerMessage};
 use kvm_event::DeviceId;
 use kvm_layout::{DisplayGroup, EdgeSide, ScreenId};
-use kvm_platform::{
-    CaptureEvent, ClipboardChange, DisplayGroupProvider, EdgeInputCapture, InputInjector, PlatformError, TextClipboard,
-};
+use kvm_platform::{CaptureEvent, DisplayGroupProvider, EdgeInputCapture, InputInjector, PlatformError};
 use kvm_proto::Frame;
 use kvm_transport::{DiscoveryReport, PeerEvent};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use super::{DaemonRuntime, lock_trust_read, lock_trust_write};
-use crate::daemon_clipboard::ClipboardTaskEvent;
+use crate::daemon_clipboard::{ClipboardActorEvent, ClipboardTaskEvent};
 use crate::daemon_pairing::PairingTaskEvent;
 use crate::daemon_state::DaemonEvent;
 
@@ -41,12 +42,11 @@ fn rejected_crossing_local_xy(
     }
 }
 
-impl<D, C, I, B> DaemonRuntime<D, C, I, B>
+impl<D, C, I> DaemonRuntime<D, C, I>
 where
     D: DisplayGroupProvider,
     C: EdgeInputCapture,
     I: InputInjector,
-    B: TextClipboard,
 {
     pub(super) async fn handle_capture_event(&mut self, ev: CaptureEvent) {
         let now = Instant::now();
@@ -91,6 +91,7 @@ where
                 let actions = self.engine.emergency_escape(now);
                 self.apply_actions(actions, now).await;
                 let _ = self.platform.injector.release_all();
+                self.platform.capture.reset_after_escape();
                 self.emit(DaemonEvent::StateChanged);
             }
             CaptureEvent::LocalActivity => {
@@ -111,9 +112,12 @@ where
         let now = Instant::now();
         match event {
             PeerEvent::Connected { device_id, peer_addr, initiated_by_local } => {
+                // 普通已验证地址刷新只做内存更新与异步入队，绝不在事件循环等待写盘。
                 if initiated_by_local {
                     let mut store = lock_trust_write(&self.trust);
-                    let _ = store.update_addrs_verified(device_id, peer_addr);
+                    if let Err(err) = store.update_addrs_verified(device_id, peer_addr) {
+                        debug!(?device_id, error = %err, "verified peer addr refresh enqueue failed");
+                    }
                 } else {
                     self.refresh_responder_peer_ip(device_id, peer_addr);
                 }
@@ -148,13 +152,22 @@ where
         };
         let is_membership = matches!(message, PeerMessage::MembershipSync { .. });
         let is_layout = matches!(message, PeerMessage::DisplayGroupUpdate(_) | PeerMessage::LayoutSnapshot(_));
+        let is_clipboard_offer = matches!(message, PeerMessage::ClipboardOffer { .. });
         let had_group = self.engine.workspace().group(&from).is_some();
 
         let actions = self.engine.on_message(from, message, now);
         self.apply_actions(actions, now).await;
 
+        if is_clipboard_offer {
+            self.emit(DaemonEvent::StateChanged);
+        }
+
         if is_membership {
-            self.sync_membership_to_transport();
+            // 群内成员同步（含撤销）：内存与 PeerPool 立即生效，绝不阻塞事件循环等待写盘；
+            // 提交失败保留 TrustStore 脏标记等待后续重试或关停 flush。
+            if let Err(err) = self.sync_membership_to_transport() {
+                warn!(error = %err, "trust persistence enqueue failed after membership sync; dirty flag retained");
+            }
             self.persist_state();
             self.emit(DaemonEvent::StateChanged);
         }
@@ -186,14 +199,11 @@ where
                     outcome.peer_name.clone(),
                     vec![outcome.peer_addr.to_string()],
                 );
-                self.sync_membership_to_transport();
+                let persist = self.sync_membership_to_transport();
                 self.apply_actions(actions, now).await;
                 self.persist_state();
-                self.emit(DaemonEvent::PairingCompleted {
-                    peer_device_id: outcome.peer_device_id,
-                    peer_name: outcome.peer_name,
-                });
-                self.emit(DaemonEvent::StateChanged);
+                // 绝不在事件循环阻塞等盘，也不在落盘失败后发出 PairingCompleted。
+                self.spawn_pairing_confirm(persist, session_id, outcome.peer_device_id, outcome.peer_name);
             }
             PairingTaskEvent::Failed { session_id, reason } => {
                 self.pairing.finish_session(session_id);
@@ -244,10 +254,10 @@ where
         }
     }
 
-    /// 处理本机剪贴板变化；返回 `false` 表示后端不再支持监听，主循环应关闭剪贴板监听分支。
-    pub(super) async fn handle_local_clipboard_change(&mut self, clip: Result<ClipboardChange, PlatformError>) -> bool {
-        match clip {
-            Ok(change) => {
+    /// 处理剪贴板独立 actor 上报的外部变化与异步写入结果（不因监听不支持而关闭写入回报通道）。
+    pub(super) async fn handle_clipboard_actor_event(&mut self, event: ClipboardActorEvent) {
+        match event {
+            ClipboardActorEvent::Change(Ok(change)) => {
                 let (outcome, actions) = self.engine.on_local_clipboard_changed(&change.text, false);
                 match outcome {
                     LocalClipboardOutcome::EmitOffer(meta) => {
@@ -259,21 +269,36 @@ where
                     }
                     _ => {}
                 }
-                true
             }
-            Err(PlatformError::ClipboardTooLarge { byte_len, max_bytes }) => {
+            ClipboardActorEvent::Change(Err(PlatformError::ClipboardTooLarge { byte_len, max_bytes })) => {
                 if self.engine.switches().can_sync_clipboard() {
                     self.emit(DaemonEvent::ClipboardSkipped { byte_len, max_bytes });
                 }
-                true
             }
-            Err(PlatformError::Unsupported(reason)) => {
-                warn!(%reason, "clipboard watch unsupported by backend; disabling clipboard watch branch");
-                false
+            ClipboardActorEvent::Change(Err(PlatformError::Unsupported(reason))) => {
+                warn!(%reason, "clipboard watch unsupported by backend; keeping write completion channel active");
             }
-            Err(err) => {
-                warn!(error = %err, "clipboard watch ended with error; disabling clipboard watch branch");
-                false
+            ClipboardActorEvent::Change(Err(err)) => {
+                warn!(error = %err, "clipboard watch ended with error; keeping write completion channel active");
+            }
+            ClipboardActorEvent::WriteDone { rev, owner, sha256, byte_len, result } => match result {
+                Ok(()) => {
+                    self.engine.on_remote_clipboard_apply_succeeded(rev, owner, sha256);
+                    self.emit(DaemonEvent::ClipboardSynced { rev, owner, byte_len });
+                }
+                Err(PlatformError::ClipboardTooLarge { byte_len, max_bytes }) => {
+                    self.engine.on_remote_clipboard_apply_failed(rev, owner, sha256);
+                    self.emit(DaemonEvent::ClipboardSkipped { byte_len, max_bytes });
+                }
+                Err(err) => {
+                    self.engine.on_remote_clipboard_apply_failed(rev, owner, sha256);
+                    self.emit(DaemonEvent::StateChanged);
+                    warn!(rev, ?owner, error = %err, "failed to write synced clipboard text");
+                }
+            },
+            ClipboardActorEvent::WriteSkipped { rev, owner, sha256 } => {
+                self.engine.on_remote_clipboard_apply_failed(rev, owner, sha256);
+                self.emit(DaemonEvent::StateChanged);
             }
         }
     }

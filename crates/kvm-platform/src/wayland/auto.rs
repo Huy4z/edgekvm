@@ -236,6 +236,13 @@ impl EdgeInputCapture for LinuxEdgeCapture {
             Self::Fallback(capture) => capture.capabilities(),
         }
     }
+
+    fn reset_after_escape(&mut self) {
+        match self {
+            Self::Wayland(capture) => capture.reset_after_escape(),
+            Self::Fallback(capture) => capture.reset_after_escape(),
+        }
+    }
 }
 
 /// 键鼠注入后端。
@@ -299,6 +306,20 @@ impl TextClipboard for LinuxTextClipboard {
         match self {
             Self::Wayland(clipboard) => clipboard.set_max_bytes(max_bytes),
             Self::Fallback(clipboard) => clipboard.set_max_bytes(max_bytes),
+        }
+    }
+
+    fn max_bytes_updater(&self) -> Option<std::sync::Arc<dyn Fn(usize) + Send + Sync>> {
+        match self {
+            Self::Wayland(clipboard) => clipboard.max_bytes_updater(),
+            Self::Fallback(clipboard) => clipboard.max_bytes_updater(),
+        }
+    }
+
+    async fn shutdown(&mut self) -> Result<(), PlatformError> {
+        match self {
+            Self::Wayland(clipboard) => clipboard.shutdown().await,
+            Self::Fallback(clipboard) => clipboard.shutdown().await,
         }
     }
 }
