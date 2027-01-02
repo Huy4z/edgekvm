@@ -1,0 +1,17 @@
+[package]
+name = "kvm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+kvm-event.workspace = true
+kvm-layout.workspace = true
+kvm-proto.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

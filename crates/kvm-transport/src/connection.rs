@@ -48,26 +48,28 @@ impl Connection {
         let (in_tx, in_rx) = mpsc::channel::<Frame>(RECV_QUEUE);
 
         let reader = tokio::spawn(async move {
-            let mut payload = [0u8; kvm_proto::MAX_PAYLOAD];
+            let mut payload = Vec::new();
             loop {
                 let mut header = [0u8; HEADER_LEN];
                 if let Err(e) = rd.read_exact(&mut header).await {
                     debug!("connection read ended: {e}");
                     return;
                 }
-                let frame = match decode_header(header) {
-                    Ok((ty, len)) => {
-                        if let Err(e) = rd.read_exact(&mut payload[..len]).await {
-                            debug!("connection read ended: {e}");
-                            return;
-                        }
-                        decode_payload(ty, &payload[..len])
+                let (ty, len) = match decode_header(header) {
+                    Ok(parts) => parts,
+                    Err(e) => {
+                        tracing::warn!("malformed frame from peer, closing: {e}");
+                        return;
                     }
-                    Err(e) => Err(e),
                 };
-                match frame {
-                    Ok(f) => {
-                        if in_tx.send(f).await.is_err() {
+                payload.resize(len, 0);
+                if let Err(e) = rd.read_exact(&mut payload[..len]).await {
+                    debug!("connection read ended: {e}");
+                    return;
+                }
+                match decode_payload(ty, &payload[..len]) {
+                    Ok(frame) => {
+                        if in_tx.send(frame).await.is_err() {
                             return;
                         }
                     }
@@ -121,9 +123,10 @@ impl Connection {
     }
 
     /// 内存中的一对连接（测试用）：走真实的编解码和读写任务，只是不经过网卡。
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn pair() -> (Connection, Connection) {
         let (a, b) = tokio::io::duplex(64 * 1024);
-        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let addr = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
         (Connection::spawn(a, addr, None), Connection::spawn(b, addr, None))
     }
 }
