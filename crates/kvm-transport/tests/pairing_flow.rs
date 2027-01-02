@@ -9,8 +9,9 @@ use std::time::{Duration, Instant};
 use kvm_event::InputEvent;
 use kvm_proto::Frame;
 use kvm_transport::{
-    Identity, PairingConfig, PairingGuard, PairingListener, PairingRole, PairingServer, PairingTlsSetup, TcpListener,
-    TlsSetup, TransportError, connect, connect_pairing, pair_with_peer,
+    AcceptedTransport, Identity, PairingConfig, PairingGuard, PairingListener, PairingRole, PairingServer,
+    PairingTlsSetup, PeerLink, PeerLinkConfig, TcpTlsBackend, TransportBackend, TransportContext, TransportError,
+    TrustedSet, connect_pairing, pair_with_peer,
 };
 use tokio::sync::Mutex;
 use tokio::time::timeout;
@@ -79,14 +80,40 @@ async fn normal_pairing_derives_identical_code_and_enables_business_mtls() {
     assert!(fps_b.contains(&id_a.fingerprint));
 
     // 配对完成后，双方信任名单驱动的严格 edgekvm/1 mTLS 业务通道立即可用。
-    let tls_b = TlsSetup::new(&id_b, &fps_b).unwrap();
-    let tls_a = TlsSetup::new(&id_a, &fps_a).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0", &tls_b).await.unwrap();
+    // 业务信任直接取自配对写入的信任名单（fps_a/fps_b），而不是手工白名单。
+    let dev_b = id_b.fingerprint.device_id();
+    let dev_a = id_a.fingerprint.device_id();
+    let backend = TcpTlsBackend::new();
+    let listener = backend
+        .bind(
+            "127.0.0.1:0".parse().unwrap(),
+            TransportContext {
+                identity: Arc::new((*id_b).clone()),
+                trusted: TrustedSet::from_fingerprints(fps_b),
+                handshake_timeout: Duration::from_secs(2),
+            },
+        )
+        .await
+        .unwrap();
     let business_addr = listener.local_addr().unwrap();
     let accept = tokio::spawn(async move { listener.accept().await });
-    let client_conn = connect(business_addr, &tls_a).await.unwrap();
-    let server_conn = accept.await.unwrap().unwrap();
-    let (mut s, c) = (server_conn, client_conn);
+    let client_stream = backend
+        .dial_fast(
+            business_addr,
+            dev_b,
+            TransportContext {
+                identity: Arc::new((*id_a).clone()),
+                trusted: TrustedSet::from_fingerprints(fps_a),
+                handshake_timeout: Duration::from_secs(2),
+            },
+        )
+        .await
+        .unwrap();
+    let AcceptedTransport::Fast { stream: server_stream, .. } = accept.await.unwrap().unwrap() else {
+        panic!("expected fast control role");
+    };
+    let mut s = PeerLink::spawn(server_stream, dev_a, business_addr, PeerLinkConfig::default());
+    let c = PeerLink::spawn(client_stream, dev_b, business_addr, PeerLinkConfig::default());
     let key = Frame::Input { seq: 1, ts_us: 2, event: InputEvent::Key { code: 30, pressed: true } };
     c.try_send(key.clone()).unwrap();
     assert_eq!(timeout(Duration::from_secs(2), s.recv()).await.unwrap(), Some(key));
@@ -98,33 +125,59 @@ async fn protocol_isolation_and_untrusted_business_rejection() {
     let id_b = Identity::generate().unwrap();
     let id_c = Identity::generate().unwrap();
 
-    let business_tls = TlsSetup::new(&id_b, &[id_a.fingerprint]).unwrap();
-    let business_listener = TcpListener::bind("127.0.0.1:0", &business_tls).await.unwrap();
-    let business_addr = business_listener.local_addr().unwrap();
+    let dev_a = id_a.fingerprint.device_id();
+    let dev_b = id_b.fingerprint.device_id();
+    let backend = TcpTlsBackend::new();
+    let listener = backend
+        .bind(
+            "127.0.0.1:0".parse().unwrap(),
+            TransportContext {
+                identity: Arc::new(id_b.clone()),
+                trusted: TrustedSet::from_device_ids([dev_a]),
+                handshake_timeout: Duration::from_secs(2),
+            },
+        )
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
 
-    // 配对 ALPN 连不上业务监听器，业务 ALPN 也连不上配对监听器。
+    // 1) 配对 ALPN 只进入配对通道：业务 accept() 收不到它，而 accept_pairing() 收到。
     let setup_c = PairingTlsSetup::new(&id_c).unwrap();
-    let (server_res, client_res) =
-        tokio::join!(business_listener.accept(), connect_pairing(business_addr, &setup_c, Duration::from_millis(500)));
-    assert!(server_res.is_err());
-    assert!(client_res.is_err());
+    let pairing_client = tokio::spawn(async move { connect_pairing(addr, &setup_c, Duration::from_millis(800)).await });
+    let paired = timeout(Duration::from_secs(2), listener.accept_pairing()).await.unwrap().unwrap();
+    assert!(pairing_client.await.unwrap().is_ok());
+    assert!(paired.connection.peer_device_id().unwrap() == dev_c(id_c.fingerprint));
+    // 配对连接绝不出现在业务 accept 队列。
+    assert!(timeout(Duration::from_millis(150), listener.accept()).await.is_err());
 
-    let pairing_setup_b = PairingTlsSetup::new(&id_b).unwrap();
-    let pairing_listener = PairingListener::bind("127.0.0.1:0", &pairing_setup_b).await.unwrap();
-    let pairing_addr = pairing_listener.local_addr().unwrap();
-    let accept_pairing = tokio::spawn(async move { pairing_listener.accept(Duration::from_secs(2)).await });
-    let business_tls_c = TlsSetup::new(&id_c, &[id_b.fingerprint]).unwrap();
-    assert!(connect(pairing_addr, &business_tls_c).await.is_err());
-    assert!(accept_pairing.await.unwrap().is_err());
-
-    // 陌生设备走 edgekvm/1 业务通道被严格拒绝，无法收发任何帧。
-    let (server_res, client_res) = tokio::join!(business_listener.accept(), connect(business_addr, &business_tls_c));
-    let server_res = server_res;
-    assert!(server_res.is_err(), "business listener rejects unknown client certificate");
-    if let Ok(mut conn) = client_res {
-        let _ = conn.try_send(Frame::Ping { nonce: 1 });
-        assert_eq!(timeout(Duration::from_secs(2), conn.recv()).await.unwrap(), None);
+    // 2) 陌生设备（C）用业务 ALPN 连同一个单端口：服务端严格拒绝，不产生任何流。
+    let bad_ctx = TransportContext {
+        identity: Arc::new(id_c.clone()),
+        trusted: TrustedSet::from_device_ids([dev_b]),
+        handshake_timeout: Duration::from_millis(800),
+    };
+    let dial_res = TcpTlsBackend::new().dial_fast(addr, dev_b, bad_ctx.clone()).await;
+    let server_res = timeout(Duration::from_millis(500), listener.accept()).await;
+    assert!(server_res.is_err(), "untrusted client must never reach business accept queue");
+    if let Ok(stream) = dial_res {
+        let mut link = PeerLink::spawn(stream, dev_b, addr, PeerLinkConfig::default());
+        let _ = link.try_send(Frame::Ping { nonce: 1 });
+        assert_eq!(timeout(Duration::from_secs(2), link.recv()).await.unwrap(), None);
     }
+
+    // 3) 业务 ALPN 连不上独立的配对监听器。
+    let pairing_setup_b = PairingTlsSetup::new(&id_b).unwrap();
+    let pairing_listener =
+        PairingListener::bind("127.0.0.1:0", &pairing_setup_b, Duration::from_secs(2)).await.unwrap();
+    let pairing_addr = pairing_listener.local_addr().unwrap();
+    let accept_pairing = tokio::spawn(async move { pairing_listener.accept().await });
+    let dial_business = TcpTlsBackend::new();
+    assert!(dial_business.dial_fast(pairing_addr, dev_b, bad_ctx).await.is_err());
+    assert!(accept_pairing.await.unwrap().is_err());
+}
+
+fn dev_c(fp: kvm_transport::Fingerprint) -> kvm_event::DeviceId {
+    fp.device_id()
 }
 
 #[tokio::test]

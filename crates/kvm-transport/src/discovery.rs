@@ -76,7 +76,15 @@ impl DiscoveryConfig {
     }
 
     pub fn is_trusted(&self, device_id: DeviceId) -> bool {
-        self.trust.read().map(|store| store.is_trusted(device_id)).unwrap_or(false)
+        // 锁中毒时恢复内部状态而不是静默返回 false：否则已信任设备会被误判为陌生设备，
+        // 发现扫描与可信寻回会悄悄把它们过滤掉。
+        match self.trust.read() {
+            Ok(store) => store.is_trusted(device_id),
+            Err(poisoned) => {
+                tracing::warn!("discovery trust store lock poisoned; recovering inner state");
+                poisoned.into_inner().is_trusted(device_id)
+            }
+        }
     }
 }
 
@@ -275,9 +283,90 @@ pub(crate) fn next_request_id() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::RwLock;
+
+    use crate::trust::TrustStore;
 
     fn iface(name: &str, ip: &str, mask: &str) -> DiscoveryInterface {
         DiscoveryInterface::ipv4(name, ip.parse().unwrap(), mask.parse().unwrap())
+    }
+
+    #[test]
+    fn is_trusted_recovers_poisoned_trust_lock_and_keeps_real_verdict() {
+        use std::sync::atomic::AtomicU64;
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "edgekvm-disc-poison-{}-{}.json",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let store = TrustStore::open(&path).unwrap();
+        // 构造一个含已信任设备 + 已移除（墓碑）设备的信任名单。
+        let trusted_id = DeviceId([7; 32]);
+        let revoked_id = DeviceId([8; 32]);
+        let trust: SharedTrustStore = Arc::new(RwLock::new(store));
+        {
+            let mut guard = trust.write().unwrap();
+            guard
+                .upsert_trusted(crate::trust::TrustedPeer {
+                    device_id: trusted_id,
+                    display_name: "trusted-peer".to_string(),
+                    last_addrs: Vec::new(),
+                    paired_at_unix: 1,
+                    revoked: false,
+                })
+                .unwrap();
+            guard
+                .upsert_trusted(crate::trust::TrustedPeer {
+                    device_id: revoked_id,
+                    display_name: "revoked-peer".to_string(),
+                    last_addrs: Vec::new(),
+                    paired_at_unix: 1,
+                    revoked: false,
+                })
+                .unwrap();
+            guard.revoke(revoked_id).unwrap();
+        }
+
+        // 故意在持写锁的线程中 panic，让信任名单锁中毒。
+        let poison_target = trust.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_target.write().unwrap();
+            panic!("intentional poison for trust fallback regression");
+        })
+        .join();
+        assert!(trust.read().is_err(), "trust lock must be poisoned by the panicking writer");
+
+        let config = DiscoveryConfig::new(DeviceId([1; 32]), "local", OsKind::Linux, 24800, trust);
+
+        // 捕获 is_trusted 在锁中毒恢复路径上发出的结构化 WARN 日志。
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = SharedBuf::default();
+        let writer_buf = buf.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(move || writer_buf.clone()).finish();
+        let (trusted, revoked, unknown) = tracing::subscriber::with_default(subscriber, || {
+            (config.is_trusted(trusted_id), config.is_trusted(revoked_id), config.is_trusted(DeviceId([9; 32])))
+        });
+        let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("WARN") && logs.contains("poisoned") && logs.contains("discovery trust store"),
+            "poisoned trust recovery must emit a structured WARN from DiscoveryConfig::is_trusted, got: {logs:?}"
+        );
+        // 中毒后不能静默返回 false：已信任设备仍必须判为可信，墓碑设备仍必须判为不可信。
+        assert!(trusted, "poisoned trust lock must recover inner state, not silently report false");
+        assert!(!revoked, "revoked tombstone must stay untrusted after recovery");
+        assert!(!unknown, "unknown device stays untrusted after recovery");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -1,7 +1,9 @@
-//! 持久化信任名单：以证书指纹 `DeviceId` 为主键，局域网地址只作可刷新缓存。
+//! 持久化信任名单：以 **设备** 的证书 SHA-256 指纹（`DeviceId`）为主键，局域网地址只作可刷新缓存。
 //!
-//! 写入采用「同目录临时文件 → `sync_all` → 原子 `rename`」；被移除的设备保留
-//! `revoked` 墓碑，只有重新完成 6 位**配对码**握手才能清除墓碑。
+//! - 持久化写入采用「同目录临时文件 → `sync_all` → 原子 `rename`」；
+//! - 被移除的 **设备** 保留 `revoked` 墓碑记录，只有重新完成 6 位**配对码**握手才能清除墓碑
+//!   （或在收到已鉴权群内可信设备同步的重新配对记录且经本机审批通过后触发）；
+//! - 信任名单的 `RwLock` 若中毒绝不静默吞错或按“不信任/信任”敷衍返回，一律恢复内部状态并记录 `warn!` 告警。
 
 use std::collections::HashMap;
 use std::fs;
@@ -13,12 +15,35 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kvm_event::DeviceId;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::{Fingerprint, TransportError};
 
 pub type SharedTrustStore = Arc<RwLock<TrustStore>>;
 
-/// 一条可信设备记录。
+/// 读取共享信任名单；若锁已中毒（持锁线程 panic），记录告警并恢复内部状态继续读取。
+pub fn read_trust_store(trust: &SharedTrustStore) -> std::sync::RwLockReadGuard<'_, TrustStore> {
+    match trust.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            warn!("trust store read lock poisoned; recovering inner state");
+            poisoned.into_inner()
+        }
+    }
+}
+
+/// 写入共享信任名单；若锁已中毒，记录告警并恢复内部状态继续写入，绝不静默跳过撤销/安全状态变更。
+pub fn write_trust_store(trust: &SharedTrustStore) -> std::sync::RwLockWriteGuard<'_, TrustStore> {
+    match trust.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            warn!("trust store write lock poisoned; recovering inner state");
+            poisoned.into_inner()
+        }
+    }
+}
+
+/// 一条可信 **设备** 记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedPeer {
     pub device_id: DeviceId,
@@ -130,7 +155,8 @@ impl TrustStore {
         self.peers.get(&device_id).map(|p| !p.revoked).unwrap_or(false)
     }
 
-    /// 只在完成新的 6 位配对握手后调用，清除被移除设备的墓碑。
+    /// 清除被移除 **设备** 的墓碑。只允许在以下两种情形之一调用（ADR-0001）：
+    /// 完成真实的 6 位**配对码**握手，或收到已鉴权群内可信设备同步的重新配对记录且经本机准入策略/人工审批通过。
     pub fn clear_revocation_on_re_pair(&mut self, device_id: DeviceId) -> Result<(), TransportError> {
         if let Some(peer) = self.peers.get_mut(&device_id)
             && peer.revoked
@@ -141,7 +167,7 @@ impl TrustStore {
         Ok(())
     }
 
-    /// 仅在严格 mTLS 已验证对端 32 字节指纹后刷新地址缓存。
+    /// 仅在严格 mTLS 已验证对端完整 32 字节证书指纹后刷新地址缓存。
     pub fn update_addrs_verified(
         &mut self,
         device_id: DeviceId,
@@ -315,6 +341,47 @@ mod tests {
         store.upsert_trusted(peer(2, "192.168.1.6:24800")).unwrap();
         store.revoke(DeviceId([2; 32])).unwrap();
         assert!(store.update_addrs_verified(DeviceId([2; 32]), "192.168.1.8:24800".parse().unwrap()).is_err());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn poison_recovery_logs_warning_on_read_and_write() {
+        // 验证恢复分支确实记录 warn!，隔离使用捕获型 subscriber。
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = SharedBuf::default();
+        let writer_buf = buf.clone();
+        let make_writer = move || writer_buf.clone();
+        let subscriber = tracing_subscriber::fmt().with_ansi(false).with_writer(make_writer).finish();
+
+        let path = temp_store_path("poison-warn");
+        let mut store = TrustStore::open(&path).unwrap();
+        store.upsert_trusted(peer(4, "192.168.1.11:24800")).unwrap();
+        let trust: SharedTrustStore = Arc::new(RwLock::new(store));
+        let poison_target = trust.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_target.write().unwrap();
+            panic!("intentional poison for warn log regression");
+        })
+        .join();
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(read_trust_store(&trust).is_trusted(DeviceId([4; 32])));
+            write_trust_store(&trust).revoke(DeviceId([4; 32])).unwrap();
+        });
+        let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("WARN") && logs.contains("poisoned"),
+            "expected poison recovery WARN logs, got: {logs:?}"
+        );
         let _ = fs::remove_file(&path);
     }
 }

@@ -1,5 +1,11 @@
 //! Background tasks for [`PeerPool`](crate::PeerPool): accept loop, reconnect
 //! maintenance, per-peer dialing, and independent heartbeat/backpressure drivers.
+//!
+//! Each fast driver is created with the *epoch* assigned at registration time; it never
+//! re-reads the current epoch, so a stale driver that is cancelled late can never tear
+//! down the link that replaced it. Trust is re-checked while holding the pool state lock
+//! at registration, so a revocation that completed before registration cannot be
+//! bypassed by an in-flight handshake.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,41 +15,85 @@ use kvm_proto::Frame;
 use tracing::{debug, warn};
 
 use crate::channel::{PeerLink, PeerLinkReceiver, PeerLinkSender};
-use crate::peer_pool::{ActiveLink, DisconnectReason, PeerEvent, PeerPoolInner};
+use crate::peer_pool::{ActiveLink, DisconnectReason, PeerEvent, PeerPoolInner, lock_events, lock_inbox, lock_state};
 use crate::slow_channel::SlowLink;
-use crate::transport_trait::{AcceptedTransport, PeerTransport, TransportListener};
+use crate::transport_trait::{AcceptedPairing, AcceptedTransport, PairingTransport, PeerTransport, TransportListener};
 use crate::{SendError, TransportError};
 
 pub(crate) async fn accept_loop(inner: Arc<PeerPoolInner>, listener: Box<dyn TransportListener>) {
     loop {
-        match listener.accept().await {
-            Ok(AcceptedTransport::Fast { peer_id, peer_addr, stream }) => {
-                handle_incoming_fast(&inner, peer_id, peer_addr, stream);
-            }
-            Ok(AcceptedTransport::Slow { peer_id, peer_addr, stream }) => {
-                if peer_id == inner.local_id || !inner.trusted.is_device_trusted(peer_id) {
-                    debug!(%peer_addr, "dropping slow stream from untrusted peer");
-                    continue;
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok(AcceptedTransport::Fast { peer_id, peer_addr, stream }) => {
+                    handle_incoming_fast(&inner, peer_id, peer_addr, stream).await;
                 }
-                let link = SlowLink::spawn(stream, peer_id, peer_addr, inner.slow_config());
-                if inner.slow_tx.send(link).is_err() {
-                    debug!("slow link consumer is gone");
+                Ok(AcceptedTransport::Slow { peer_id, peer_addr, stream }) => {
+                    handle_incoming_slow(&inner, peer_id, peer_addr, stream);
                 }
-            }
-            Ok(AcceptedTransport::Pairing { connection, .. }) => {
-                if inner.pairing_tx.send(*connection).is_err() {
-                    debug!("pairing handler is gone");
+                Err(err) => {
+                    debug!(?err, "rejected incoming connection");
+                    tokio::task::yield_now().await;
                 }
+            },
+            pairing = listener.accept_pairing() => match pairing {
+                Ok(AcceptedPairing { connection, .. }) => {
+                    handle_incoming_pairing(&inner, connection);
+                }
+                Err(err) => {
+                    debug!(?err, "rejected incoming pairing connection");
+                    tokio::task::yield_now().await;
+                }
+            },
+        }
+    }
+}
+
+fn handle_incoming_slow(
+    inner: &Arc<PeerPoolInner>,
+    peer_id: DeviceId,
+    peer_addr: std::net::SocketAddr,
+    stream: Box<dyn PeerTransport>,
+) {
+    if peer_id == inner.local_id || !inner.trusted.is_device_trusted(peer_id) {
+        debug!(%peer_addr, "dropping slow stream from untrusted peer");
+        return;
+    }
+    let link = SlowLink::spawn(stream, peer_id, peer_addr, inner.slow_config());
+    // 有界慢通道连接队列满时直接丢弃新慢连接并记录告警，避免事件循环被拖慢时无限堆积。
+    if let Err(mpsc_error) = inner.slow_tx.try_send(link) {
+        match mpsc_error {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                warn!(
+                    %peer_addr,
+                    capacity = inner.config.slow_link_queue_capacity,
+                    "slow link queue full; dropping incoming slow channel"
+                );
             }
-            Err(err) => {
-                debug!(?err, "rejected incoming connection");
-                tokio::task::yield_now().await;
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                debug!("slow link consumer is gone");
             }
         }
     }
 }
 
-fn handle_incoming_fast(
+fn handle_incoming_pairing(inner: &Arc<PeerPoolInner>, connection: Box<dyn PairingTransport>) {
+    // 配对连接以抽象 `PairingTransport` 对象进入配对队列；上层用 `pair_as_responder` 处理。
+    if let Err(mpsc_error) = inner.pairing_tx.try_send(connection) {
+        match mpsc_error {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                warn!(
+                    capacity = inner.config.pairing_queue_capacity,
+                    "pairing connection queue full; dropping incoming pairing connection"
+                );
+            }
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                debug!("pairing handler is gone");
+            }
+        }
+    }
+}
+
+async fn handle_incoming_fast(
     inner: &Arc<PeerPoolInner>,
     peer_id: DeviceId,
     peer_addr: std::net::SocketAddr,
@@ -65,35 +115,46 @@ fn handle_incoming_fast(
     register_active(inner, peer_id, peer_addr, stream, false);
 }
 
-fn register_active(
+pub(crate) fn register_active(
     inner: &Arc<PeerPoolInner>,
     peer_id: DeviceId,
     peer_addr: std::net::SocketAddr,
     stream: Box<dyn PeerTransport>,
     initiated_by_local: bool,
 ) {
-    let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    if state.shutdown {
-        return;
+    {
+        let mut state = lock_state(inner);
+        if state.shutdown {
+            return;
+        }
+        // 在连接表注册临界区内重新检查实时信任：撤销可在握手完成之后、注册之前发生，
+        // 一旦撤销返回，任何在途快通道都不得再注册（ADR-0001）。
+        if !inner.trusted.is_device_trusted(peer_id) {
+            debug!(%peer_addr, "dropping in-flight fast link for peer revoked before registration");
+            return;
+        }
+        if state.links.contains_key(&peer_id) {
+            debug!(%peer_addr, "duplicate fast link for peer; keeping existing primary link");
+            return;
+        }
+        // Monotonic link generation counter so late cleanup from an older connection never drops a newer reconnect.
+        state.next_epoch = state.next_epoch.wrapping_add(1);
+        let epoch = state.next_epoch;
+        let link = PeerLink::spawn(stream, peer_id, peer_addr, inner.link_config());
+        let (sender, receiver) = link.split();
+        let driver_sender = sender.clone();
+        let driver_inner = inner.clone();
+        let driver = tokio::spawn(async move {
+            let reason = run_fast_driver(driver_inner.clone(), peer_id, epoch, receiver, driver_sender).await;
+            on_link_lost(&driver_inner, peer_id, epoch, reason);
+        });
+        // 新 epoch 生效前清空该对端可能残留的旧帧，防止旧连接残留占用新连接配额。
+        lock_inbox(inner).clear_peer(peer_id);
+        state.links.insert(peer_id, ActiveLink { epoch, sender, peer_addr, initiated_by_local, driver });
+        // 持 state 锁同步写入事件槽（锁顺序 state -> events），防止与并发断连的 Disconnected 倒置。
+        lock_events(inner).push(PeerEvent::Connected { device_id: peer_id, peer_addr, initiated_by_local });
     }
-    if state.links.contains_key(&peer_id) {
-        debug!(%peer_addr, "duplicate fast link for peer; keeping existing primary link");
-        return;
-    }
-    // Monotonic link generation counter so late cleanup from an older connection never drops a newer reconnect.
-    state.next_epoch = state.next_epoch.wrapping_add(1);
-    let epoch = state.next_epoch;
-    let link = PeerLink::spawn(stream, peer_id, peer_addr, inner.link_config());
-    let (sender, receiver) = link.split();
-    let driver_sender = sender.clone();
-    let driver_inner = inner.clone();
-    let driver = tokio::spawn(async move {
-        let reason = run_fast_driver(driver_inner.clone(), peer_id, receiver, driver_sender).await;
-        on_link_lost(&driver_inner, peer_id, epoch, reason);
-    });
-    state.links.insert(peer_id, ActiveLink { epoch, sender, peer_addr, initiated_by_local, driver });
-    drop(state);
-    let _ = inner.events_tx.send(PeerEvent::Connected { device_id: peer_id, peer_addr, initiated_by_local });
+    inner.events_notify.notify_one();
 }
 
 fn map_disconnect(error: SendError) -> DisconnectReason {
@@ -106,6 +167,7 @@ fn map_disconnect(error: SendError) -> DisconnectReason {
 async fn run_fast_driver(
     inner: Arc<PeerPoolInner>,
     peer_id: DeviceId,
+    epoch: u64,
     mut receiver: PeerLinkReceiver,
     sender: PeerLinkSender,
 ) -> DisconnectReason {
@@ -131,7 +193,10 @@ async fn run_fast_driver(
                             }
                             Frame::Pong { .. } => {}
                             other => {
-                                let _ = inner.inbox_tx.send((peer_id, other));
+                                // 携带注册时分配的 epoch：旧连接晚到的帧不会挤占新连接的配额。
+                                if !inner.try_route_inbox(peer_id, epoch, other) {
+                                    return DisconnectReason::Backpressure;
+                                }
                             }
                         }
                     }
@@ -154,7 +219,7 @@ async fn run_fast_driver(
     }
 }
 
-fn remove_link(
+fn remove_link_sync(
     inner: &Arc<PeerPoolInner>,
     peer_id: DeviceId,
     epoch: u64,
@@ -162,9 +227,14 @@ fn remove_link(
     abort_driver: bool,
 ) {
     let removed = {
-        let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock_state(inner);
         if state.links.get(&peer_id).map(|link| link.epoch) == Some(epoch) {
-            state.links.remove(&peer_id)
+            let removed = state.links.remove(&peer_id);
+            lock_inbox(inner).clear_peer(peer_id);
+            if removed.is_some() {
+                lock_events(inner).push(PeerEvent::Disconnected { device_id: peer_id, reason });
+            }
+            removed
         } else {
             None
         }
@@ -174,16 +244,16 @@ fn remove_link(
             link.driver.abort();
         }
         drop(link.sender);
-        let _ = inner.events_tx.send(PeerEvent::Disconnected { device_id: peer_id, reason });
+        inner.events_notify.notify_one();
     }
 }
 
 fn on_link_lost(inner: &Arc<PeerPoolInner>, peer_id: DeviceId, epoch: u64, reason: DisconnectReason) {
-    remove_link(inner, peer_id, epoch, reason, false);
+    remove_link_sync(inner, peer_id, epoch, reason, false);
 }
 
 pub(crate) fn disconnect_if_epoch(inner: &Arc<PeerPoolInner>, peer_id: DeviceId, epoch: u64, reason: DisconnectReason) {
-    remove_link(inner, peer_id, epoch, reason, true);
+    remove_link_sync(inner, peer_id, epoch, reason, true);
 }
 
 pub(crate) async fn maintenance_loop(inner: Arc<PeerPoolInner>) {
@@ -193,7 +263,7 @@ pub(crate) async fn maintenance_loop(inner: Arc<PeerPoolInner>) {
     loop {
         ticker.tick().await;
         let peers: Vec<DeviceId> = {
-            let state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = lock_state(&inner);
             if state.shutdown {
                 return;
             }
@@ -209,7 +279,7 @@ pub(crate) async fn maintenance_loop(inner: Arc<PeerPoolInner>) {
 
 pub(crate) fn start_dial(inner: &Arc<PeerPoolInner>, peer_id: DeviceId, force: bool) {
     let addrs = {
-        let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock_state(inner);
         if state.shutdown || state.links.contains_key(&peer_id) || state.dialing.contains(&peer_id) {
             return;
         }
@@ -241,7 +311,7 @@ pub(crate) fn start_dial(inner: &Arc<PeerPoolInner>, peer_id: DeviceId, force: b
             }
         }
         {
-            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = lock_state(&inner);
             state.dialing.remove(&peer_id);
             if state.shutdown || !inner.trusted.is_device_trusted(peer_id) {
                 return;
@@ -265,17 +335,20 @@ pub(crate) fn start_dial(inner: &Arc<PeerPoolInner>, peer_id: DeviceId, force: b
 
 pub(crate) fn shutdown(inner: &Arc<PeerPoolInner>) {
     let links = {
-        let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock_state(inner);
         if state.shutdown {
             return;
         }
         state.shutdown = true;
         state.peer_addrs.clear();
         state.dialing.clear();
+        lock_inbox(inner).clear_all();
         state.links.drain().map(|(_, link)| link).collect::<Vec<_>>()
     };
     inner.trusted.clear();
     for link in links {
         link.driver.abort();
     }
+    inner.events_notify.notify_waiters();
+    inner.inbox_notify.notify_waiters();
 }

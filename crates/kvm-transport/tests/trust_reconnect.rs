@@ -11,8 +11,9 @@ use std::time::Duration;
 use kvm_event::OsKind;
 use kvm_proto::Frame;
 use kvm_transport::{
-    DiscoveryConfig, DiscoveryInterface, Identity, InMemoryDiscoveryHub, LanDiscovery, SharedTrustStore, TcpListener,
-    TlsSetup, TransportError, connect, reconnect_with_discovery,
+    AcceptedTransport, DiscoveryConfig, DiscoveryInterface, Identity, InMemoryDiscoveryHub, LanDiscovery, PeerLink,
+    PeerLinkConfig, SharedTrustStore, TcpTlsBackend, TransportBackend, TransportContext, TransportError, TrustedSet,
+    reconnect_with_discovery,
 };
 use tokio::time::timeout;
 
@@ -24,29 +25,41 @@ async fn business_roundtrip_works(
 ) -> bool {
     let server_fps = server_trust.read().unwrap().trusted_fingerprints();
     let client_fps = client_trust.read().unwrap().trusted_fingerprints();
-    let Ok(server_tls) = TlsSetup::new(server_id, &server_fps) else {
-        return false;
+    let server_dev = server_id.fingerprint.device_id();
+    let client_dev = client_id.fingerprint.device_id();
+    let backend = TcpTlsBackend::new();
+    let server_ctx = TransportContext {
+        identity: Arc::new(server_id.clone()),
+        trusted: TrustedSet::from_fingerprints(server_fps),
+        handshake_timeout: Duration::from_secs(2),
     };
-    let Ok(client_tls) = TlsSetup::new(client_id, &client_fps) else {
-        return false;
+    let client_ctx = TransportContext {
+        identity: Arc::new(client_id.clone()),
+        trusted: TrustedSet::from_fingerprints(client_fps),
+        handshake_timeout: Duration::from_secs(2),
     };
-    let Ok(listener) = TcpListener::bind("127.0.0.1:0", &server_tls).await else {
+    let Ok(listener) = backend.bind("127.0.0.1:0".parse().unwrap(), server_ctx).await else {
         return false;
     };
     let addr = listener.local_addr().unwrap();
-    let accept = tokio::spawn(async move { listener.accept().await });
-    let client = connect(addr, &client_tls).await;
-    let server = accept.await.unwrap();
-    match (server, client) {
-        (Ok(mut server), Ok(client)) => {
-            let msg = Frame::Ping { nonce: 7 };
-            if client.try_send(msg.clone()).is_err() {
-                return false;
-            }
-            timeout(Duration::from_millis(500), server.recv()).await.ok().flatten() == Some(msg)
-        }
-        _ => false,
+    let accept = tokio::spawn(async move { timeout(Duration::from_secs(2), listener.accept()).await });
+    let Ok(client_stream) = backend.dial_fast(addr, server_dev, client_ctx).await else {
+        accept.abort();
+        return false;
+    };
+    let Ok(Ok(Ok(AcceptedTransport::Fast { peer_id, stream: server_stream, .. }))) = accept.await else {
+        return false;
+    };
+    if peer_id != client_dev {
+        return false;
     }
+    let mut s_link = PeerLink::spawn(server_stream, client_dev, addr, PeerLinkConfig::default());
+    let c_link = PeerLink::spawn(client_stream, server_dev, addr, PeerLinkConfig::default());
+    let msg = Frame::Ping { nonce: 7 };
+    if c_link.try_send(msg.clone()).is_err() {
+        return false;
+    }
+    timeout(Duration::from_millis(500), s_link.recv()).await.ok().flatten() == Some(msg)
 }
 
 #[tokio::test]
@@ -107,8 +120,19 @@ async fn peer_ip_change_falls_back_to_discovery_and_refreshes_cached_addr() {
     let discovery_a = hub.register(cfg_a, nics_a);
     let discovery_b = hub.register(cfg_b, nics_b);
 
-    let server_tls = TlsSetup::new(&id_b, &trust_b.read().unwrap().trusted_fingerprints()).unwrap();
-    let listener = TcpListener::bind("0.0.0.0:0", &server_tls).await.unwrap();
+    let server_trusted = TrustedSet::from_fingerprints(trust_b.read().unwrap().trusted_fingerprints());
+    let backend = TcpTlsBackend::new();
+    let listener = backend
+        .bind(
+            "0.0.0.0:0".parse().unwrap(),
+            TransportContext {
+                identity: Arc::new(id_b.clone()),
+                trusted: server_trusted,
+                handshake_timeout: Duration::from_secs(2),
+            },
+        )
+        .await
+        .unwrap();
     let new_port = listener.local_addr().unwrap().port();
     let new_addr = SocketAddr::from(([127, 0, 0, 2], new_port));
     discovery_b.simulate_ip_change(new_addr);
@@ -126,10 +150,17 @@ async fn peer_ip_change_falls_back_to_discovery_and_refreshes_cached_addr() {
     let cached = trust_a.read().unwrap().peer(id_b_id).unwrap().last_addrs.clone();
     assert_eq!(cached[0], new_addr, "verified address refreshes cached last_addrs");
 
-    let mut server_conn = timeout(Duration::from_secs(2), accept).await.unwrap().unwrap().unwrap();
-    let client_conn = outcome.connection;
-    client_conn.try_send(Frame::Ping { nonce: 42 }).unwrap();
-    assert_eq!(timeout(Duration::from_secs(2), server_conn.recv()).await.unwrap(), Some(Frame::Ping { nonce: 42 }));
+    let server_stream = match timeout(Duration::from_secs(2), accept).await.unwrap().unwrap().unwrap() {
+        AcceptedTransport::Fast { peer_id, stream, .. } => {
+            assert_eq!(peer_id, id_a_id);
+            stream
+        }
+        AcceptedTransport::Slow { .. } => panic!("expected fast business stream"),
+    };
+    let mut server_link = PeerLink::spawn(server_stream, id_a_id, new_addr, PeerLinkConfig::default());
+    let client_link = PeerLink::spawn(outcome.connection, id_b_id, new_addr, PeerLinkConfig::default());
+    client_link.try_send(Frame::Ping { nonce: 42 }).unwrap();
+    assert_eq!(timeout(Duration::from_secs(2), server_link.recv()).await.unwrap(), Some(Frame::Ping { nonce: 42 }));
 
     // 开关关闭且只信任老设备：扫描只展示可信老设备，不暴露陌生设备。
     let report = discovery_a.scan(Duration::from_millis(30)).await.unwrap();

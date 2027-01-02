@@ -17,22 +17,6 @@ use tracing::warn;
 use crate::transport_trait::TrustedSet;
 use crate::{Fingerprint, Identity, TransportError};
 
-/// 建好的客户端/服务端 TLS 配置，可在多次连接间复用。
-#[derive(Clone)]
-pub struct TlsSetup {
-    pub(crate) server: Arc<ServerConfig>,
-    pub(crate) client: Arc<ClientConfig>,
-}
-
-impl TlsSetup {
-    pub fn new(identity: &Identity, trusted: &[Fingerprint]) -> Result<Self, TransportError> {
-        let trusted = TrustedSet::from_fingerprints(trusted.iter().copied());
-        let server = business_listener_config(identity, trusted.clone())?;
-        let client = business_dialer_config(identity, trusted)?;
-        Ok(Self { server, client })
-    }
-}
-
 /// `ring` 后端在当前 rustls 版本标记了 deprecated（因不含后量子算法），
 /// 但它无需 C/CMake 工具链且纯静态构建稳定，局域网 mTLS 场景完全足够。
 pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
@@ -45,7 +29,7 @@ pub(crate) fn placeholder_server_name() -> Result<ServerName<'static>, Transport
     ServerName::try_from("edgekvm").map_err(|_| TransportError::Handshake("invalid placeholder SNI".to_string()))
 }
 
-/// Build a strict `edgekvm/1` TLS 1.3 listener config backed by a live trust set.
+/// 严格 `edgekvm/1` TLS 1.3 监听配置：只信任活信任集合中的证书指纹（mTLS 客户端证书校验）。
 pub(crate) fn business_listener_config(
     identity: &Identity,
     trusted: TrustedSet,
@@ -60,7 +44,7 @@ pub(crate) fn business_listener_config(
     Ok(Arc::new(server))
 }
 
-/// Build a strict `edgekvm/1` TLS 1.3 dialer config backed by a live trust set.
+/// 严格 `edgekvm/1` TLS 1.3 拨号配置：只信任活信任集合中的证书指纹（mTLS 服务端证书校验）。
 pub(crate) fn business_dialer_config(
     identity: &Identity,
     trusted: TrustedSet,

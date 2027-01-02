@@ -18,7 +18,8 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 pub use crate::pairing_guard::PairingGuard;
-use crate::pairing_tls::{PairingConnection, PairingListener, PairingTlsSetup, connect_pairing};
+use crate::pairing_tls::TcpTlsPairingBackend;
+use crate::transport_trait::{PairingBackend, PairingTransport, TransportContext};
 use crate::trust::{SharedTrustStore, TrustedPeer, unix_now_secs};
 use crate::{Identity, TransportError};
 
@@ -133,19 +134,32 @@ type PromptFuture = Pin<Box<dyn Future<Output = bool> + Send + 'static>>;
 pub type PairingPrompt = Arc<dyn Fn(PendingPairing) -> PromptFuture + Send + Sync>;
 
 /// 配对通道监听端：所有入站连接先经过开关与限流检查，再进入隔离的配对握手。
+///
+/// 该独立监听器仅面向单连接/测试场景；生产多设备路径复用 [`PeerPool`](crate::PeerPool)
+/// 的单端口配对分发（通过 [`PairingBackend`] 拨号与 [`pair_as_responder`] 应答）。
+#[cfg(any(test, feature = "test-utils"))]
 pub struct PairingServer {
-    listener: PairingListener,
+    listener: Box<dyn crate::transport_trait::PairingListener>,
     local_id: DeviceId,
 }
 
+#[cfg(any(test, feature = "test-utils"))]
 impl PairingServer {
     pub async fn bind(addr: impl ToSocketAddrs, identity: &Identity) -> Result<Self, TransportError> {
-        let setup = PairingTlsSetup::new(identity)?;
-        let listener = PairingListener::bind(addr, &setup).await?;
+        let addr = tokio::net::lookup_host(addr)
+            .await?
+            .next()
+            .ok_or_else(|| TransportError::InvalidAddress("bind address did not resolve".to_string()))?;
+        let context = TransportContext {
+            identity: Arc::new(identity.clone()),
+            trusted: crate::TrustedSet::new(),
+            handshake_timeout: PAIRING_HANDSHAKE_TIMEOUT,
+        };
+        let listener = TcpTlsPairingBackend::new().bind_pairing(addr, context).await?;
         Ok(Self { listener, local_id: identity.fingerprint.device_id() })
     }
 
-    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+    pub fn local_addr(&self) -> Result<SocketAddr, TransportError> {
         self.listener.local_addr()
     }
 
@@ -158,20 +172,20 @@ impl PairingServer {
         trust: &SharedTrustStore,
         prompt: PairingPrompt,
     ) -> Result<PairingOutcome, TransportError> {
-        let (tcp, peer_addr) = self.listener.accept_tcp().await?;
+        let conn = self.listener.accept_pairing().await?;
         if !allow_discovery_and_pairing.load(Ordering::SeqCst) {
-            drop(tcp);
+            drop(conn);
             return Err(TransportError::PairingDisabled);
         }
+        let peer_addr = conn.peer_addr()?;
         let session_id = match guard.lock().await.try_begin(peer_addr.ip()) {
             Ok(id) => id,
             Err(e) => {
-                drop(tcp);
+                drop(conn);
                 return Err(e);
             }
         };
         let result = timeout(config.session_ttl, async {
-            let conn = self.listener.handshake(tcp, PAIRING_HANDSHAKE_TIMEOUT).await?;
             run_pairing(conn, self.local_id, info, trust, prompt, session_id, PairingRole::Responder).await
         })
         .await;
@@ -184,7 +198,7 @@ impl PairingServer {
     }
 }
 
-/// 主动向指定地址发起 6 位配对码握手。
+/// 主动向指定地址发起 6 位配对码握手（默认使用 TCP+mTLS 配对后端）。
 pub async fn pair_with_peer(
     addr: impl ToSocketAddrs,
     identity: &Identity,
@@ -193,22 +207,42 @@ pub async fn pair_with_peer(
     trust: &SharedTrustStore,
     prompt: PairingPrompt,
 ) -> Result<PairingOutcome, TransportError> {
-    let setup = PairingTlsSetup::new(identity)?;
+    let backend = TcpTlsPairingBackend::new();
+    pair_with_backend(&backend, addr, identity, info, config, trust, prompt).await
+}
+
+/// 通过注入的 [`PairingBackend`] 主动向指定地址发起 6 位配对码握手。
+pub async fn pair_with_backend(
+    backend: &dyn PairingBackend,
+    addr: impl ToSocketAddrs,
+    identity: &Identity,
+    info: &LocalPairingInfo,
+    config: &PairingConfig,
+    trust: &SharedTrustStore,
+    prompt: PairingPrompt,
+) -> Result<PairingOutcome, TransportError> {
+    let addr = tokio::net::lookup_host(addr)
+        .await?
+        .next()
+        .ok_or_else(|| TransportError::InvalidAddress("pairing address did not resolve".to_string()))?;
+    let context = TransportContext {
+        identity: Arc::new(identity.clone()),
+        trusted: crate::TrustedSet::new(),
+        handshake_timeout: PAIRING_HANDSHAKE_TIMEOUT,
+    };
     let local_id = identity.fingerprint.device_id();
     let session_id = next_local_session_id();
-    timeout(config.session_ttl, async {
-        let conn = connect_pairing(addr, &setup, PAIRING_HANDSHAKE_TIMEOUT).await?;
-        run_pairing(conn, local_id, info, trust, prompt, session_id, PairingRole::Initiator).await
-    })
-    .await
-    .map_err(|_| TransportError::Timeout)?
+    let conn = backend.dial_pairing(addr, context).await?;
+    timeout(config.session_ttl, run_pairing(conn, local_id, info, trust, prompt, session_id, PairingRole::Initiator))
+        .await
+        .map_err(|_| TransportError::Timeout)?
 }
 
 /// Complete responder-side pairing on a pairing connection accepted from the
 /// shared single listening port (ALPN `edgekvm-pair/1`).
 #[allow(clippy::too_many_arguments)]
 pub async fn pair_as_responder(
-    conn: PairingConnection,
+    conn: Box<dyn PairingTransport>,
     local_id: DeviceId,
     guard: &Arc<Mutex<PairingGuard>>,
     allow_discovery_and_pairing: &Arc<AtomicBool>,
@@ -243,7 +277,7 @@ pub async fn pair_as_responder(
 }
 
 async fn run_pairing(
-    mut conn: PairingConnection,
+    mut conn: Box<dyn PairingTransport>,
     local_id: DeviceId,
     info: &LocalPairingInfo,
     trust: &SharedTrustStore,
@@ -322,8 +356,7 @@ async fn run_pairing(
         revoked: false,
     };
     {
-        let mut store =
-            trust.write().map_err(|_| TransportError::TrustStore("trust store lock poisoned".to_string()))?;
+        let mut store = crate::trust::write_trust_store(trust);
         store.clear_revocation_on_re_pair(peer_id)?;
         store.upsert_trusted(record)?;
     }
