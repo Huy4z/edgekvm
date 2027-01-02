@@ -11,7 +11,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kvm_proto::{DeviceId, Frame};
+use kvm_event::DeviceId;
+use kvm_proto::Frame;
 use kvm_transport::{
     AcceptedTransport, Identity, PairingBackend, PairingTransport, PeerPool, PeerTransport, TcpTlsPairingBackend,
     TransportBackend, TransportContext, TransportListener, TrustedSet,
@@ -166,7 +167,7 @@ async fn injected_backend_replaces_fast_and_slow_channels_without_tcp() {
     // 慢通道也走注入的后端：A 向 B 打开慢通道，B 收到的是被接受为 Slow 的流。
     let slow = pool_a.open_slow_channel(dev_b).await.unwrap();
     let _b_slow = timeout(Duration::from_secs(2), pool_b.next_slow()).await.unwrap().unwrap();
-    slow.send_frame(kvm_proto::SlowFrame::DataReject { rev: 1, reason: kvm_proto::ClipboardRejectReason::NotFound })
+    slow.send_frame(kvm_proto::SlowFrame::DataReject { rev: 1, reason: kvm_core::ClipboardRejectReason::NotFound })
         .await
         .unwrap();
 }

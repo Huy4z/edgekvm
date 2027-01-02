@@ -1,6 +1,7 @@
 //! `InputCapture` 门户 + EIS 捕获适配器：外轮廓共享边、会话恢复与逃生热键。
 
-use kvm_proto::{DeviceId, ScreenId};
+use kvm_event::DeviceId;
+use kvm_layout::ScreenId;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::warn;

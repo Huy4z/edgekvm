@@ -2,7 +2,9 @@
 
 use std::fmt::Write as _;
 
-use kvm_proto::{DeviceId, EdgeSide, ScreenId};
+use kvm_event::DeviceId;
+
+use crate::types::{EdgeSide, ScreenId};
 
 use crate::config::LayoutConfig;
 use crate::display_group::{DisplayGroup, Rect};

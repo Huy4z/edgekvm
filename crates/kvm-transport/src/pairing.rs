@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use kvm_proto::{DeviceId, OsKind, PairingFrame, WireMember};
+use kvm_event::{DeviceId, OsKind};
+use kvm_proto::{PairingFrame, WireMember};
 use tokio::net::ToSocketAddrs;
 use tokio::sync::Mutex;
 use tokio::time::timeout;

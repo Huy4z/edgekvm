@@ -98,7 +98,13 @@ export function renderAll() {
   renderConflictBanner();
   renderLimitationBanner(state.snapshot);
   dom.layoutMeta.textContent = `全局排布版本 ${state.snapshot.workspace?.rev ?? '--'}`;
-  if (state.canvas) state.canvas.setModel(state.model);
+  if (state.canvas) {
+    if (state.pendingDrag) {
+      state.canvas.setModel(state.model, { pendingPosition: state.pendingDrag });
+    } else {
+      state.canvas.setModel(state.model);
+    }
+  }
 }
 
 function renderStatusChips(snap) {

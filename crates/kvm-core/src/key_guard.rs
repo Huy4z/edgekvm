@@ -6,8 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use kvm_event::keycode::{KEY_BACKSPACE, KEY_LEFTALT, KEY_LEFTCTRL};
-use kvm_event::{InputEvent, PressKind};
-use kvm_proto::{ControlChannel, DeviceId};
+use kvm_event::{DeviceId, InputEvent, PressKind};
+
+use crate::message::ControlChannel;
 
 /// 不可关闭的逃生热键：`LeftCtrl + LeftAlt + Backspace`。
 pub const ESCAPE_HOTKEY_KEYS: [u16; 3] = [KEY_LEFTCTRL, KEY_LEFTALT, KEY_BACKSPACE];
@@ -30,17 +31,6 @@ pub const fn channel_for_event(ev: &InputEvent) -> ControlChannel {
     }
 }
 
-const fn channel_key(channel: ControlChannel) -> u8 {
-    channel.to_wire()
-}
-
-fn channel_from_key(raw: u8) -> ControlChannel {
-    match raw {
-        0 => ControlChannel::Pointer,
-        _ => ControlChannel::Keyboard,
-    }
-}
-
 fn release_event(kind: PressKind, code: u16) -> InputEvent {
     match kind {
         PressKind::Key => InputEvent::Key { code, pressed: false },
@@ -48,7 +38,7 @@ fn release_event(kind: PressKind, code: u16) -> InputEvent {
     }
 }
 
-type ChannelSlot = ([u8; 32], u8);
+type ChannelSlot = (DeviceId, ControlChannel);
 type PressedSet = BTreeSet<(PressKind, u16)>;
 
 /// 按 `(DeviceId, ControlChannel)` 严格隔离的防卡键守卫。
@@ -68,11 +58,11 @@ impl KeyGuard {
     pub fn track(&mut self, source: DeviceId, channel: ControlChannel, ev: &InputEvent) -> bool {
         match ev.press_state() {
             Some((kind, code, true)) => {
-                self.pressed.entry((source.0, channel_key(channel))).or_default().insert((kind, code));
+                self.pressed.entry((source, channel)).or_default().insert((kind, code));
                 true
             }
             Some((kind, code, false)) => {
-                let key = (source.0, channel_key(channel));
+                let key = (source, channel);
                 let removed = self.pressed.get_mut(&key).is_some_and(|set| set.remove(&(kind, code)));
                 if self.pressed.get(&key).is_some_and(BTreeSet::is_empty) {
                     self.pressed.remove(&key);
@@ -90,7 +80,7 @@ impl KeyGuard {
 
     /// 精确释放指定来源在指定通道上所有仍处于按下的键/按钮。
     pub fn release_channel(&mut self, source: DeviceId, channel: ControlChannel) -> Vec<InputEvent> {
-        let Some(set) = self.pressed.remove(&(source.0, channel_key(channel))) else {
+        let Some(set) = self.pressed.remove(&(source, channel)) else {
             return Vec::new();
         };
         set.into_iter().map(|(kind, code)| release_event(kind, code)).collect()
@@ -110,9 +100,7 @@ impl KeyGuard {
     /// 释放全部来源的全部已按下键/按钮（逃生热键或暂停本机共享时使用）。
     pub fn release_all(&mut self) -> Vec<(DeviceId, ControlChannel, InputEvent)> {
         let mut out = Vec::new();
-        for ((dev_bytes, ch_raw), set) in std::mem::take(&mut self.pressed) {
-            let dev = DeviceId(dev_bytes);
-            let ch = channel_from_key(ch_raw);
+        for ((dev, ch), set) in std::mem::take(&mut self.pressed) {
             for (kind, code) in set {
                 out.push((dev, ch, release_event(kind, code)));
             }
@@ -121,7 +109,7 @@ impl KeyGuard {
     }
 
     pub fn has_pressed(&self, source: DeviceId, channel: ControlChannel) -> bool {
-        self.pressed.get(&(source.0, channel_key(channel))).is_some_and(|set| !set.is_empty())
+        self.pressed.get(&(source, channel)).is_some_and(|set| !set.is_empty())
     }
 
     pub fn has_any_for_source(&self, source: DeviceId) -> bool {
@@ -129,7 +117,7 @@ impl KeyGuard {
     }
 
     pub fn channel_len(&self, source: DeviceId, channel: ControlChannel) -> usize {
-        self.pressed.get(&(source.0, channel_key(channel))).map_or(0, BTreeSet::len)
+        self.pressed.get(&(source, channel)).map_or(0, BTreeSet::len)
     }
 
     pub fn len(&self) -> usize {

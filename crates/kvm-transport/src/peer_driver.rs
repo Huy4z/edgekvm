@@ -10,7 +10,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kvm_proto::{DeviceId, Frame};
+use kvm_event::DeviceId;
+use kvm_proto::Frame;
 use tracing::{debug, warn};
 
 use crate::channel::{PeerLink, PeerLinkReceiver, PeerLinkSender};

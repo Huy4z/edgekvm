@@ -1,90 +1,59 @@
-//! 线缆共享数据类型（严格对齐 `GLOSSARY.md` 术语）与内部读写工具。
+//! 线缆 DTO 定义与二进制枚举编码映射（隔离 `#[repr(u8)]` 线缆字节细节，不泄漏至纯领域层）。
 
-use std::fmt;
-
+use kvm_core::{ClipboardRejectReason, ControlChannel, RevokeReason};
+use kvm_event::{DeviceId, OsKind};
+use kvm_layout::{EdgeSide, ScreenId, ScreenKind};
 use serde::{Deserialize, Serialize};
 
-/// 设备长期身份：证书 DER 编码的 SHA-256 指纹。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-pub struct DeviceId(pub [u8; 32]);
+pub(crate) use crate::codec::{
+    FieldError, Reader, parse, put_bool, put_bytes32, put_count, put_i32, put_string, put_u16, put_u32, put_u64,
+};
 
-impl DeviceId {
-    pub const LEN: usize = 32;
-
-    pub const fn new(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    pub const fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-}
-
-/// 屏幕标识（由设备在本机屏组内稳定命名）。
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-pub struct ScreenId(pub String);
-
-impl ScreenId {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<String> for ScreenId {
-    fn from(value: String) -> Self {
-        Self(value)
-    }
-}
-
-impl From<&str> for ScreenId {
-    fn from(value: &str) -> Self {
-        Self(value.to_string())
-    }
-}
-
-impl From<ScreenId> for String {
-    fn from(value: ScreenId) -> Self {
-        value.0
-    }
-}
-
-impl fmt::Display for ScreenId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-macro_rules! wire_enum {
-    ($(#[$meta:meta])* $vis:vis enum $name:ident { $($variant:ident = $value:literal),+ $(,)? }) => {
-        $(#[$meta])*
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+macro_rules! wire_enum_codec {
+    ($wire:ident <=> $domain:path { $($variant:ident = $value:literal),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
         #[repr(u8)]
-        $vis enum $name {
+        pub(crate) enum $wire {
             $($variant = $value,)+
         }
 
-        impl $name {
-            pub const fn to_wire(self) -> u8 {
+        impl $wire {
+            pub(crate) const fn to_wire(self) -> u8 {
                 self as u8
             }
+        }
 
-            pub(crate) fn from_wire(byte: u8) -> Result<Self, FieldError> {
+        impl TryFrom<u8> for $wire {
+            type Error = FieldError;
+
+            fn try_from(byte: u8) -> Result<Self, Self::Error> {
                 match byte {
                     $($value => Ok(Self::$variant),)+
                     _ => Err(FieldError::InvalidValue),
                 }
             }
         }
+
+        impl From<$domain> for $wire {
+            fn from(value: $domain) -> Self {
+                match value {
+                    $(<$domain>::$variant => Self::$variant,)+
+                }
+            }
+        }
+
+        impl From<$wire> for $domain {
+            fn from(value: $wire) -> Self {
+                match value {
+                    $($wire::$variant => Self::$variant,)+
+                }
+            }
+        }
     };
 }
 
-wire_enum! {
-    /// 屏幕类型（内置屏、外接屏、单屏设备或其它）。
-    pub enum ScreenKind {
+wire_enum_codec! {
+    WireScreenKind <=> ScreenKind {
         Internal = 0,
         External = 1,
         Single = 2,
@@ -92,9 +61,8 @@ wire_enum! {
     }
 }
 
-wire_enum! {
-    /// 共享边的方向（相对当前设备）。
-    pub enum EdgeSide {
+wire_enum_codec! {
+    WireEdgeSide <=> EdgeSide {
         Left = 0,
         Right = 1,
         Top = 2,
@@ -102,17 +70,15 @@ wire_enum! {
     }
 }
 
-wire_enum! {
-    /// 被独立租约控制的输入通道。
-    pub enum ControlChannel {
+wire_enum_codec! {
+    WireControlChannel <=> ControlChannel {
         Pointer = 0,
         Keyboard = 1,
     }
 }
 
-wire_enum! {
-    /// 控制权被收回的原因。
-    pub enum RevokeReason {
+wire_enum_codec! {
+    WireRevokeReason <=> RevokeReason {
         Preempted = 0,
         LocalActivity = 1,
         EscapeHotkey = 2,
@@ -121,18 +87,16 @@ wire_enum! {
     }
 }
 
-wire_enum! {
-    /// 对端操作系统类型。
-    pub enum OsKind {
+wire_enum_codec! {
+    WireOsKind <=> OsKind {
         Linux = 0,
         Windows = 1,
         Other = 2,
     }
 }
 
-wire_enum! {
-    /// 文本剪贴板流被拒绝的原因。
-    pub enum ClipboardRejectReason {
+wire_enum_codec! {
+    WireClipboardRejectReason <=> ClipboardRejectReason {
         TooLarge = 0,
         Disabled = 1,
         NotFound = 2,
@@ -140,7 +104,7 @@ wire_enum! {
     }
 }
 
-/// 单块屏幕的逻辑视觉矩形与缩放倍率。
+/// 单块屏幕的逻辑视觉矩形与缩放倍率（线缆/快照 DTO）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireScreen {
     pub id: ScreenId,
@@ -153,7 +117,7 @@ pub struct WireScreen {
     pub kind: ScreenKind,
 }
 
-/// 单台设备权威发布的本机屏组。
+/// 单台设备权威发布的本机屏组（线缆/快照 DTO）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireDisplayGroup {
     pub device_id: DeviceId,
@@ -163,7 +127,7 @@ pub struct WireDisplayGroup {
     pub screens: Vec<WireScreen>,
 }
 
-/// 全局排布中一台设备本机屏组的整体坐标。
+/// 全局排布中一台设备本机屏组的整体坐标（线缆/快照 DTO）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireGroupPlacement {
     pub device_id: DeviceId,
@@ -171,7 +135,7 @@ pub struct WireGroupPlacement {
     pub y: i32,
 }
 
-/// 信任设备群的成员记录。
+/// 信任设备群的成员记录（线缆 DTO）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireMember {
     pub device_id: DeviceId,
@@ -179,10 +143,6 @@ pub struct WireMember {
     pub revoked: bool,
     pub last_addrs: Vec<String>,
 }
-
-pub(crate) use crate::codec::{
-    FieldError, Reader, parse, put_bool, put_bytes32, put_count, put_i32, put_string, put_u16, put_u32, put_u64,
-};
 
 impl WireScreen {
     pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), FieldError> {
@@ -192,7 +152,7 @@ impl WireScreen {
         put_i32(out, self.w);
         put_i32(out, self.h);
         put_u32(out, self.scale_milli);
-        out.push(self.kind.to_wire());
+        out.push(WireScreenKind::from(self.kind).to_wire());
         Ok(())
     }
 
@@ -204,7 +164,7 @@ impl WireScreen {
             w: r.i32()?,
             h: r.i32()?,
             scale_milli: r.u32()?,
-            kind: ScreenKind::from_wire(r.u8()?)?,
+            kind: WireScreenKind::try_from(r.u8()?)?.into(),
         })
     }
 }

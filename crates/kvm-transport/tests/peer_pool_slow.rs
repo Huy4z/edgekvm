@@ -5,8 +5,9 @@ mod support;
 
 use std::time::{Duration, Instant};
 
+use kvm_core::ClipboardRejectReason;
 use kvm_event::InputEvent;
-use kvm_proto::{ClipboardRejectReason, Frame, SlowFrame};
+use kvm_proto::{Frame, SlowFrame};
 use kvm_transport::{DEFAULT_CLIPBOARD_MAX_BYTES, PeerPoolConfig, SlowEvent};
 use support::pool::{recv_frame_from, spawn_device, spawn_device_with, test_config, wait_for_connected};
 

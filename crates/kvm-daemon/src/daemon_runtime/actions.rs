@@ -1,81 +1,31 @@
-//! 后台引擎指令处理、核心动作执行、信任名单/连接池同步与原子落盘。
+//! `DaemonRuntime` 的指令处理、核心动作落地、信任名单/连接池同步与原子持久化。
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
-use kvm_core::{CoreAction, PeerDisconnectReason, PeerGroupEngine};
-use kvm_layout::world_to_screen_local;
+use kvm_core::{ClipboardRejectReason, CoreAction, PeerDisconnectReason};
+use kvm_event::DeviceId;
+use kvm_layout::{ScreenId, world_to_screen_local};
 use kvm_platform::{
-    DisplayGroupProvider, EdgeInputCapture, EdgePortalSegment, GrabMask as PlatformGrabMask, InputInjector,
-    TextClipboard,
+    DisplayGroupProvider, EdgeInputCapture, GrabMask as PlatformGrabMask, InputInjector, TextClipboard,
 };
-use kvm_proto::{ClipboardRejectReason, DeviceId, Frame, ScreenId};
-use kvm_transport::{
-    DisconnectReason, LanDiscovery, PeerPool, SendError, SharedTrustStore, TrustedPeer, unix_now_secs,
-};
-use tokio::sync::{broadcast, mpsc};
+use kvm_proto::Frame;
+use kvm_transport::{DisconnectReason, SendError, TrustedPeer, unix_now_secs};
 use tracing::{debug, warn};
 
-use crate::config::{DaemonConfig, DaemonStateFile, SavedWorkspaceLayout};
-use crate::daemon_clipboard::{ClipboardTaskEvent, LocalClipboardCache, spawn_reject_clipboard, spawn_serve_clipboard};
+use super::{DaemonRuntime, lock_trust_write};
+use crate::config::{DaemonStateFile, SavedWorkspaceLayout};
+use crate::daemon_clipboard::{spawn_reject_clipboard, spawn_serve_clipboard};
 use crate::daemon_handle::DaemonCommand;
-use crate::daemon_pairing::{PairingManager, parse_peer_addrs};
+use crate::daemon_pairing::parse_peer_addrs;
 use crate::daemon_state::{
     DaemonEvent, LayoutConflictSummary, PendingApprovalSummary, build_daemon_snapshot, build_workspace_snapshot,
     compute_local_edge_portals,
 };
 
 const GRACEFUL_FLUSH_WAIT: Duration = Duration::from_millis(25);
-
-/// 装配到后台引擎的四项正交平台能力。
-pub struct PlatformBundle<D, C, I, B> {
-    pub display: D,
-    pub capture: C,
-    pub injector: I,
-    pub clipboard: B,
-}
-
-pub(crate) fn lock_trust_read(trust: &SharedTrustStore) -> std::sync::RwLockReadGuard<'_, kvm_transport::TrustStore> {
-    match trust.read() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-            warn!("trust store read lock poisoned; recovering inner state");
-            poisoned.into_inner()
-        }
-    }
-}
-
-pub(crate) fn lock_trust_write(trust: &SharedTrustStore) -> std::sync::RwLockWriteGuard<'_, kvm_transport::TrustStore> {
-    match trust.write() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-            warn!("trust store write lock poisoned; recovering inner state");
-            poisoned.into_inner()
-        }
-    }
-}
-
-pub(crate) struct DaemonRuntime<D, C, I, B> {
-    pub(crate) config: DaemonConfig,
-    pub(crate) local_id: DeviceId,
-    pub(crate) engine: PeerGroupEngine,
-    pub(crate) pool: Arc<PeerPool>,
-    pub(crate) trust: SharedTrustStore,
-    pub(crate) discovery: Arc<dyn LanDiscovery>,
-    pub(crate) platform: PlatformBundle<D, C, I, B>,
-    pub(crate) pairing: PairingManager,
-    pub(crate) clipboard_cache: LocalClipboardCache,
-    pub(crate) clipboard_tx: mpsc::UnboundedSender<ClipboardTaskEvent>,
-    pub(crate) events_tx: broadcast::Sender<DaemonEvent>,
-    pub(crate) last_grab: PlatformGrabMask,
-    pub(crate) last_edge_portals: Vec<EdgePortalSegment>,
-    pub(crate) recent_layout_conflict: Option<LayoutConflictSummary>,
-    pub(crate) last_discovery_reconnect: Instant,
-    pub(crate) discovery_reconnect_inflight: bool,
-}
 
 impl<D, C, I, B> DaemonRuntime<D, C, I, B>
 where
@@ -84,11 +34,11 @@ where
     I: InputInjector,
     B: TextClipboard,
 {
-    pub(crate) fn emit(&self, event: DaemonEvent) {
+    pub(super) fn emit(&self, event: DaemonEvent) {
         let _ = self.events_tx.send(event);
     }
 
-    pub(crate) async fn handle_command(&mut self, cmd: DaemonCommand) -> bool {
+    pub(super) async fn handle_command(&mut self, cmd: DaemonCommand) -> bool {
         let now = Instant::now();
         match cmd {
             DaemonCommand::Snapshot { reply } => {
@@ -233,16 +183,16 @@ where
         false
     }
 
-    pub(crate) async fn apply_actions(&mut self, actions: Vec<CoreAction>, now: Instant) {
+    pub(super) async fn apply_actions(&mut self, actions: Vec<CoreAction>, now: Instant) {
         let mut sent_peers: HashSet<DeviceId> = HashSet::new();
         let mut disconnects: Vec<(DeviceId, PeerDisconnectReason)> = Vec::new();
         let mut backpressure_peers: Vec<DeviceId> = Vec::new();
 
         for action in actions {
             match action {
-                CoreAction::Send { to, frame } => {
+                CoreAction::Send { to, message } => {
                     sent_peers.insert(to);
-                    if let Err(err) = self.pool.try_send(to, frame) {
+                    if let Err(err) = self.pool.try_send(to, Frame::from(message)) {
                         debug!(?to, ?err, "fast channel send failed");
                         if err == SendError::Full {
                             backpressure_peers.push(to);
@@ -337,9 +287,6 @@ where
                     }
                     self.pool.revoke_peer(peer);
                 }
-                PeerDisconnectReason::HeartbeatTimeout => {
-                    self.pool.disconnect_peer(peer, DisconnectReason::HeartbeatTimeout);
-                }
                 PeerDisconnectReason::Backpressure => {
                     self.pool.disconnect_peer(peer, DisconnectReason::Backpressure);
                 }
@@ -359,7 +306,7 @@ where
     }
 
     /// 把 `PeerGroupEngine::membership` 同步到 `TrustStore` 与 `PeerPool`（包含新增信任、地址更新与撤销墓碑）。
-    pub(crate) fn sync_membership_to_transport(&mut self) {
+    pub(super) fn sync_membership_to_transport(&mut self) {
         if self.engine.membership().is_revoked(&self.local_id) {
             let all_known: Vec<DeviceId> = {
                 let mut store = lock_trust_write(&self.trust);
@@ -436,7 +383,7 @@ where
         }
     }
 
-    pub(crate) fn sync_edge_portals(&mut self) {
+    pub(super) fn sync_edge_portals(&mut self) {
         let next = compute_local_edge_portals(
             self.engine.workspace(),
             &self.local_id,
@@ -451,7 +398,7 @@ where
         }
     }
 
-    pub(crate) fn persist_state(&self) {
+    pub(super) fn persist_state(&self) {
         let r = self.engine.routing();
         let state = DaemonStateFile {
             version: 1,
@@ -470,7 +417,7 @@ where
         }
     }
 
-    pub(crate) fn local_return_position(&self) -> (ScreenId, i32, i32) {
+    pub(super) fn local_return_position(&self) -> (ScreenId, i32, i32) {
         let r = self.engine.routing();
         let ws = self.engine.workspace();
         if let Some(group) = ws.group(&self.local_id)
@@ -483,7 +430,7 @@ where
         (r.pointer_screen.clone(), r.pointer_xy.0, r.pointer_xy.1)
     }
 
-    pub(crate) fn broadcast_layout_digest(&self) {
+    pub(super) fn broadcast_layout_digest(&self) {
         let digest = Frame::LayoutDigest {
             rev: self.engine.workspace().layout.rev,
             author_id: self.engine.workspace().layout.author_id,
@@ -492,5 +439,14 @@ where
         for peer in self.engine.connected_peers() {
             let _ = self.pool.try_send(peer, digest.clone());
         }
+    }
+
+    pub(super) async fn shutdown_cleanup(&mut self) {
+        let now = Instant::now();
+        let escape = self.engine.emergency_escape(now);
+        self.apply_actions(escape, now).await;
+        let _ = self.platform.capture.set_grab_mask(PlatformGrabMask::NONE);
+        let _ = self.platform.injector.release_all();
+        self.persist_state();
     }
 }

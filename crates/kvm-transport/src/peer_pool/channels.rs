@@ -6,7 +6,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use kvm_proto::{DeviceId, Frame};
+use kvm_event::DeviceId;
+use kvm_proto::Frame;
 use tracing::warn;
 
 use super::{ActiveLink, DisconnectReason, MAX_PENDING_EVENTS_PER_DEVICE, PeerEvent, PeerPoolInner, lock_state};

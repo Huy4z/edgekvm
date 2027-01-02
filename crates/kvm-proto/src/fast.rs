@@ -3,11 +3,13 @@
 //! 线缆格式沿用 4 字节大端帧头 `[类型 u8][标志 u8][负载长度 u16]`；
 //! 旧帧的编码保持不变，因此 `MouseMotion` 仍然恰好是 20 字节。
 
-use kvm_event::{InputEvent, ScrollAxis};
+use kvm_core::{ControlChannel, RevokeReason};
+use kvm_event::{DeviceId, InputEvent, ScrollAxis};
+use kvm_layout::{EdgeSide, ScreenId};
 
 use crate::types::{
-    self, ControlChannel, DeviceId, EdgeSide, FieldError, RevokeReason, ScreenId, WireDisplayGroup, WireGroupPlacement,
-    WireMember,
+    self, FieldError, WireControlChannel, WireDisplayGroup, WireEdgeSide, WireGroupPlacement, WireMember,
+    WireRevokeReason,
 };
 use crate::{HEADER_LEN, MAX_FAST_FRAME_PAYLOAD, ProtoError};
 
@@ -241,7 +243,7 @@ impl Frame {
                 let t = ty::POINTER_ENTER;
                 types::put_u32(out, *serial);
                 append_string(out, target_screen.as_str(), t, start)?;
-                out.push(entry_edge.to_wire());
+                out.push(WireEdgeSide::from(*entry_edge).to_wire());
                 types::put_u16(out, *norm_pos_milli);
                 t
             }
@@ -260,16 +262,16 @@ impl Frame {
                 ty::FOCUS_RELEASE
             }
             Frame::ControlRevoked { channel, serial, reason } => {
-                out.push(channel.to_wire());
+                out.push(WireControlChannel::from(*channel).to_wire());
                 types::put_u32(out, *serial);
-                out.push(reason.to_wire());
+                out.push(WireRevokeReason::from(*reason).to_wire());
                 ty::CONTROL_REVOKED
             }
             Frame::Handoff { target_device, target_screen, entry_edge, norm_pos_milli } => {
                 let t = ty::HANDOFF;
                 types::put_bytes32(out, &target_device.0);
                 append_string(out, target_screen.as_str(), t, start)?;
-                out.push(entry_edge.to_wire());
+                out.push(WireEdgeSide::from(*entry_edge).to_wire());
                 types::put_u16(out, *norm_pos_milli);
                 t
             }

@@ -25,7 +25,8 @@ use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use kvm_proto::{DeviceId, PairingFrame};
+use kvm_event::DeviceId;
+use kvm_proto::PairingFrame;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tracing::warn;
 

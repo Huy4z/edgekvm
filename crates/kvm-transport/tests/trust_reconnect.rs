@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
-use kvm_proto::{Frame, OsKind};
+use kvm_event::OsKind;
+use kvm_proto::Frame;
 use kvm_transport::{
     AcceptedTransport, DiscoveryConfig, DiscoveryInterface, Identity, InMemoryDiscoveryHub, LanDiscovery, PeerLink,
     PeerLinkConfig, SharedTrustStore, TcpTlsBackend, TransportBackend, TransportContext, TransportError, TrustedSet,

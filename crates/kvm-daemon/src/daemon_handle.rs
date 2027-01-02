@@ -6,7 +6,7 @@ use std::net::SocketAddr;
 
 use anyhow::{Result, anyhow};
 use kvm_core::{FocusMode, LocalSwitches};
-use kvm_proto::DeviceId;
+use kvm_event::DeviceId;
 use kvm_transport::DiscoveryReport;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, oneshot};

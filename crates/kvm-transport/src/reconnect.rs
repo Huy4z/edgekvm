@@ -7,7 +7,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kvm_proto::DeviceId;
+use kvm_event::DeviceId;
 
 use crate::discovery::LanDiscovery;
 use crate::peer_listener::TcpTlsBackend;

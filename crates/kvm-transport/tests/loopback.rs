@@ -67,13 +67,13 @@ async fn mutual_trust_exchanges_frames_both_ways() {
     let Connected { server, client } = setup(true, true).await.expect("mutual trust must connect");
     let mut s_link = PeerLink::spawn(
         server,
-        kvm_proto::DeviceId([1; 32]),
+        kvm_event::DeviceId([1; 32]),
         "127.0.0.1:0".parse().unwrap(),
         PeerLinkConfig::default(),
     );
     let mut c_link = PeerLink::spawn(
         client,
-        kvm_proto::DeviceId([2; 32]),
+        kvm_event::DeviceId([2; 32]),
         "127.0.0.1:0".parse().unwrap(),
         PeerLinkConfig::default(),
     );
@@ -94,13 +94,13 @@ async fn assert_no_data_flows(conn: Option<Connected>) {
         // 若 TLS 握手侥幸完成（例如 TLS 1.3 延迟告警），随后立刻断开且收不到任何帧。
         let mut s_link = PeerLink::spawn(
             server,
-            kvm_proto::DeviceId([0; 32]),
+            kvm_event::DeviceId([0; 32]),
             "127.0.0.1:0".parse().unwrap(),
             PeerLinkConfig::default(),
         );
         let mut c_link = PeerLink::spawn(
             client,
-            kvm_proto::DeviceId([0; 32]),
+            kvm_event::DeviceId([0; 32]),
             "127.0.0.1:0".parse().unwrap(),
             PeerLinkConfig::default(),
         );

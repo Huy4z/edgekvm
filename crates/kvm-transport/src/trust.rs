@@ -13,7 +13,7 @@ use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kvm_proto::DeviceId;
+use kvm_event::DeviceId;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -236,7 +236,8 @@ fn dedup_addrs(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
     out
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// 以「同目录临时文件 → `sync_all` → 原子 `rename`」方式落盘文件，避免断电或崩溃留下半截数据。
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -245,7 +246,7 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     {
         fs::create_dir_all(parent)?;
     }
-    let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("trusted_peers.json");
+    let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("state.json");
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
 
@@ -257,8 +258,11 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         options.mode(0o600);
     }
     let mut tmp = options.open(&tmp_path)?;
-    tmp.write_all(bytes)?;
-    tmp.sync_all()?;
+    if let Err(err) = tmp.write_all(bytes).and_then(|()| tmp.sync_all()) {
+        drop(tmp);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
     drop(tmp);
 
     #[cfg(windows)]

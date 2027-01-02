@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use kvm_proto::{DeviceId, OsKind};
+use kvm_event::{DeviceId, OsKind};
 
 use crate::TransportError;
 use crate::trust::SharedTrustStore;

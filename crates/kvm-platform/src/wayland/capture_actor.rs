@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use kvm_event::DeviceId;
 use kvm_layout::DisplayGroup;
-use kvm_proto::{DeviceId, EdgeSide, ScreenId};
+use kvm_layout::{EdgeSide, ScreenId};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use zbus::{Message, MessageStream, OwnedObjectPath, OwnedVariant};

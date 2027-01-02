@@ -176,7 +176,7 @@ async fn protocol_isolation_and_untrusted_business_rejection() {
     assert!(accept_pairing.await.unwrap().is_err());
 }
 
-fn dev_c(fp: kvm_transport::Fingerprint) -> kvm_proto::DeviceId {
+fn dev_c(fp: kvm_transport::Fingerprint) -> kvm_event::DeviceId {
     fp.device_id()
 }
 

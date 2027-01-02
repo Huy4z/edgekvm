@@ -177,7 +177,7 @@ fn parse_json_body<T: DeserializeOwned>(body: &[u8]) -> Result<T, DispatchResult
         .map_err(|err| DispatchResult::error(400, "invalid_json", format!("invalid JSON body: {err}")))
 }
 
-fn parse_device_id(text: &str) -> Result<kvm_proto::DeviceId, DispatchResult> {
+fn parse_device_id(text: &str) -> Result<kvm_event::DeviceId, DispatchResult> {
     device_id_from_hex(text.trim())
         .map_err(|err| DispatchResult::error(400, "invalid_request", format!("invalid device_id: {err}")))
 }

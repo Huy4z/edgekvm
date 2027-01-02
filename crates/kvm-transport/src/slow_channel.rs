@@ -14,10 +14,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use kvm_core::ClipboardRejectReason;
+use kvm_event::DeviceId;
 use kvm_proto::slow::{SLOW_HEADER_LEN, decode_header, decode_payload};
 use kvm_proto::{
-    ClipboardRejectReason, ClipboardStreamAssembler, ClipboardStreamError, ClipboardText, DEFAULT_CLIPBOARD_MAX_BYTES,
-    DeviceId, MAX_SLOW_CHUNK_LEN, SlowFrame,
+    ClipboardStreamAssembler, ClipboardStreamError, ClipboardText, DEFAULT_CLIPBOARD_MAX_BYTES, MAX_SLOW_CHUNK_LEN,
+    SlowFrame,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -268,6 +270,11 @@ impl SlowLink {
 
     pub fn try_next_event(&mut self) -> Option<SlowEvent> {
         self.events_rx.try_recv().ok()
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn is_event_stream_closed(&self) -> bool {
+        self.events_rx.is_closed()
     }
 
     pub fn close(self) {}

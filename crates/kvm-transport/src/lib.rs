@@ -78,7 +78,9 @@ pub use transport_trait::{
     AcceptedPairing, AcceptedTransport, PairingBackend, PairingListener as PairingListenerTrait, PairingTransport,
     PeerTransport, TransportBackend, TransportContext, TransportListener, TrustedSet,
 };
-pub use trust::{SharedTrustStore, TrustStore, TrustedPeer, read_trust_store, unix_now_secs, write_trust_store};
+pub use trust::{
+    SharedTrustStore, TrustStore, TrustedPeer, atomic_write, read_trust_store, unix_now_secs, write_trust_store,
+};
 
 use thiserror::Error;
 

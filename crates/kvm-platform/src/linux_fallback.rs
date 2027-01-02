@@ -12,8 +12,9 @@
 
 use std::future::pending;
 
+use kvm_event::DeviceId;
 use kvm_layout::{DisplayGroup, Screen};
-use kvm_proto::{DeviceId, ScreenId, ScreenKind};
+use kvm_layout::{ScreenId, ScreenKind};
 
 use crate::{ClipboardChange, DisplayGroupProvider, PlatformError, TextClipboard};
 

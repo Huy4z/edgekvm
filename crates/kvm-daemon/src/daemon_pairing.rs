@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow};
-use kvm_proto::DeviceId;
+use kvm_event::DeviceId;
 use kvm_transport::{
     Identity, LanDiscovery, LocalPairingInfo, PairingConfig, PairingGuard, PairingOutcome, PairingPrompt,
     PairingTransport, PendingPairing, SharedTrustStore, pair_as_responder, pair_with_peer,

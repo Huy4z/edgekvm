@@ -7,13 +7,15 @@
 
 use std::cmp::Ordering;
 
+use kvm_event::DeviceId;
 use kvm_layout::{
     DisplayGroup, HotplugResult, LayoutConfig, LayoutError, SnapResult, Workspace, WorkspaceLayout,
     resolve_overlap_position,
 };
-use kvm_proto::{DeviceId, Frame, WireDisplayGroup, WireGroupPlacement};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+use crate::message::PeerMessage;
 
 /// 并发修改全局排布被更高全序快照覆盖时的温和冲突提示。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,9 +29,9 @@ pub struct LayoutConflictNotice {
 /// 收到远端 `LayoutSnapshot` 后的收敛结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LayoutSyncOutcome {
-    Accepted { forward: Frame, conflict: Option<LayoutConflictNotice> },
+    Accepted { forward: PeerMessage, conflict: Option<LayoutConflictNotice> },
     Ignored,
-    LocalNewer { reply: Frame },
+    LocalNewer { reply: PeerMessage },
     RejectedInvalid(LayoutError),
 }
 
@@ -37,8 +39,8 @@ pub enum LayoutSyncOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DigestOutcome {
     UpToDate,
-    NeedSnapshot(Frame),
-    LocalNewer(Frame),
+    NeedSnapshot(PeerMessage),
+    LocalNewer(PeerMessage),
 }
 
 /// 收到远端 `DisplayGroupUpdate` 后的结果。
@@ -101,37 +103,33 @@ impl LayoutSync {
         self.workspace.layout.author_id
     }
 
-    /// 构造当前的整份 `LayoutSnapshot` 广播帧。
-    pub fn snapshot_frame(&self) -> Frame {
-        Frame::LayoutSnapshot {
-            rev: self.workspace.layout.rev,
-            author_id: self.workspace.layout.author_id,
-            groups: self.workspace.layout.to_wire(),
-        }
+    /// 构造当前的整份 `LayoutSnapshot` 广播消息。
+    pub fn snapshot_message(&self) -> PeerMessage {
+        PeerMessage::LayoutSnapshot(self.workspace.layout.clone())
     }
 
-    /// 构造当前的 `LayoutDigest` 版本摘要帧（用于建连后校验排布是否一致）。
-    pub fn digest_frame(&self) -> Frame {
-        Frame::LayoutDigest {
+    /// 构造当前的 `LayoutDigest` 版本摘要消息（用于建连后校验排布是否一致）。
+    pub fn digest_message(&self) -> PeerMessage {
+        PeerMessage::LayoutDigest {
             rev: self.workspace.layout.rev,
             author_id: self.workspace.layout.author_id,
             sha256: compute_layout_digest(&self.workspace.layout),
         }
     }
 
-    /// 构造本机当前的 `DisplayGroupUpdate` 帧。
-    pub fn local_display_group_frame(&self) -> Option<Frame> {
-        self.workspace.group(&self.local_device).cloned().map(|g| Frame::DisplayGroupUpdate(WireDisplayGroup::from(g)))
+    /// 构造本机当前的 `DisplayGroupUpdate` 消息。
+    pub fn local_display_group_message(&self) -> Option<PeerMessage> {
+        self.workspace.group(&self.local_device).cloned().map(PeerMessage::DisplayGroupUpdate)
     }
 
-    /// 构造本机已知的全部 `DisplayGroupUpdate` 帧（本机优先，其余按 `DeviceId` 排序，跳过 `exclude`）。
+    /// 构造本机已知的全部 `DisplayGroupUpdate` 消息（本机优先，其余按 `DeviceId` 排序，跳过 `exclude`）。
     ///
     /// 新建连的设备在收到高版本 `LayoutSnapshot` 前就能获知当前离线第三方设备的本机屏组，
     /// 避免因缺少该第三方屏组而拒绝合法快照。
-    pub fn known_display_group_frames(&self, exclude: Option<DeviceId>) -> Vec<Frame> {
+    pub fn known_display_group_messages(&self, exclude: Option<DeviceId>) -> Vec<PeerMessage> {
         let mut out = Vec::new();
         if let Some(local) = self.workspace.group(&self.local_device) {
-            out.push(Frame::DisplayGroupUpdate(WireDisplayGroup::from(local.clone())));
+            out.push(PeerMessage::DisplayGroupUpdate(local.clone()));
         }
         let mut others: Vec<DisplayGroup> = self
             .workspace
@@ -141,7 +139,7 @@ impl LayoutSync {
             .collect();
         others.sort_by_key(|g| g.device_id.0);
         for g in others {
-            out.push(Frame::DisplayGroupUpdate(WireDisplayGroup::from(g)));
+            out.push(PeerMessage::DisplayGroupUpdate(g));
         }
         out
     }
@@ -157,19 +155,19 @@ impl LayoutSync {
         device_id: &DeviceId,
         target_x: i32,
         target_y: i32,
-    ) -> Result<(SnapResult, Frame), LayoutError> {
+    ) -> Result<(SnapResult, PeerMessage), LayoutError> {
         let result = self.workspace.drag_device(device_id, target_x, target_y)?;
         self.workspace.layout.rev = self.workspace.layout.rev.saturating_add(1);
         self.workspace.layout.author_id = self.local_device;
         self.pending_local_edit_rev = Some(self.workspace.layout.rev);
-        Ok((result, self.snapshot_frame()))
+        Ok((result, self.snapshot_message()))
     }
 
     /// 本机操作系统屏幕发生变化时更新本机屏组（单写权威递增 `display_rev`）。
     pub fn update_local_display_group(
         &mut self,
         mut new_group: DisplayGroup,
-    ) -> Result<(HotplugResult, Frame), LayoutError> {
+    ) -> Result<(HotplugResult, PeerMessage), LayoutError> {
         if new_group.device_id != self.local_device {
             return Err(LayoutError::UnknownDevice(new_group.device_id));
         }
@@ -177,74 +175,65 @@ impl LayoutSync {
         if new_group.display_rev <= current_rev {
             new_group.display_rev = current_rev.saturating_add(1);
         }
-        let wire = WireDisplayGroup::from(new_group.clone());
+        let published = new_group.clone();
         let res = self.workspace.update_display_group(new_group)?;
-        Ok((res, Frame::DisplayGroupUpdate(wire)))
+        Ok((res, PeerMessage::DisplayGroupUpdate(published)))
     }
 
     /// 处理远端单写权威发来的 `DisplayGroupUpdate`。
     pub fn apply_remote_display_group(
         &mut self,
         from: DeviceId,
-        wire: WireDisplayGroup,
+        group: DisplayGroup,
     ) -> Result<DisplayGroupOutcome, LayoutError> {
-        if wire.device_id != from {
+        if group.device_id != from {
             return Ok(DisplayGroupOutcome::RejectedWrongAuthor);
         }
         if let Some(existing) = self.workspace.group(&from) {
-            if wire.display_rev <= existing.display_rev {
+            if group.display_rev <= existing.display_rev {
                 return Ok(DisplayGroupOutcome::IgnoredStale);
             }
-            let res = self.workspace.update_display_group(DisplayGroup::from(wire))?;
+            let res = self.workspace.update_display_group(group)?;
             return Ok(DisplayGroupOutcome::Updated(res));
         }
 
-        let group = DisplayGroup::from(wire);
         let (x, y) = self.find_non_overlapping_origin(&group);
         self.workspace.add_device(group, x, y)?;
         Ok(DisplayGroupOutcome::Added { x, y })
     }
 
     /// 接收其他可信成员代为同步的离线第三方设备缓存屏组（强制标记为离线，且绝不覆盖本机）。
-    pub fn apply_cached_display_group(
-        &mut self,
-        mut wire: WireDisplayGroup,
-    ) -> Result<DisplayGroupOutcome, LayoutError> {
-        if wire.device_id == self.local_device {
+    pub fn apply_cached_display_group(&mut self, mut group: DisplayGroup) -> Result<DisplayGroupOutcome, LayoutError> {
+        if group.device_id == self.local_device {
             return Ok(DisplayGroupOutcome::RejectedWrongAuthor);
         }
-        wire.online = false;
-        if let Some(existing) = self.workspace.group(&wire.device_id) {
-            if wire.display_rev <= existing.display_rev {
+        group.online = false;
+        if let Some(existing) = self.workspace.group(&group.device_id) {
+            if group.display_rev <= existing.display_rev {
                 return Ok(DisplayGroupOutcome::IgnoredStale);
             }
-            let res = self.workspace.update_display_group(DisplayGroup::from(wire))?;
+            let res = self.workspace.update_display_group(group)?;
             return Ok(DisplayGroupOutcome::Updated(res));
         }
 
-        let group = DisplayGroup::from(wire);
         let (x, y) = self.find_non_overlapping_origin(&group);
         self.workspace.add_device(group, x, y)?;
         Ok(DisplayGroupOutcome::Added { x, y })
     }
 
     /// 按 `(rev, author_id)` 全序收敛远端整份 `LayoutSnapshot`。
-    pub fn apply_remote_snapshot(
-        &mut self,
-        rev: u64,
-        author_id: DeviceId,
-        groups: Vec<WireGroupPlacement>,
-    ) -> LayoutSyncOutcome {
+    pub fn apply_remote_snapshot(&mut self, snapshot: WorkspaceLayout) -> LayoutSyncOutcome {
+        let rev = snapshot.rev;
+        let author_id = snapshot.author_id;
         let local_rev = self.workspace.layout.rev;
         let local_author = self.workspace.layout.author_id;
         match (rev, author_id.0).cmp(&(local_rev, local_author.0)) {
             Ordering::Equal => return LayoutSyncOutcome::Ignored,
-            Ordering::Less => return LayoutSyncOutcome::LocalNewer { reply: self.snapshot_frame() },
+            Ordering::Less => return LayoutSyncOutcome::LocalNewer { reply: self.snapshot_message() },
             Ordering::Greater => {}
         }
 
-        let candidate = WorkspaceLayout::from_wire(rev, author_id, groups.clone());
-        if let Err(err) = self.workspace.apply_snapshot(&candidate) {
+        if let Err(err) = self.workspace.apply_snapshot(&snapshot) {
             return LayoutSyncOutcome::RejectedInvalid(err);
         }
 
@@ -256,14 +245,14 @@ impl LayoutSync {
         };
         self.pending_local_edit_rev = None;
 
-        LayoutSyncOutcome::Accepted { forward: Frame::LayoutSnapshot { rev, author_id, groups }, conflict }
+        LayoutSyncOutcome::Accepted { forward: PeerMessage::LayoutSnapshot(snapshot), conflict }
     }
 
     /// 对比远端 `LayoutDigest` 的版本号与作者，决定是拉取快照、回推快照还是保持现状。
     pub fn on_remote_digest(&self, rev: u64, author_id: DeviceId, _sha256: [u8; 32]) -> DigestOutcome {
         match (rev, author_id.0).cmp(&(self.workspace.layout.rev, self.workspace.layout.author_id.0)) {
-            Ordering::Greater => DigestOutcome::NeedSnapshot(Frame::LayoutRequest),
-            Ordering::Less => DigestOutcome::LocalNewer(self.snapshot_frame()),
+            Ordering::Greater => DigestOutcome::NeedSnapshot(PeerMessage::LayoutRequest),
+            Ordering::Less => DigestOutcome::LocalNewer(self.snapshot_message()),
             Ordering::Equal => DigestOutcome::UpToDate,
         }
     }

@@ -12,6 +12,8 @@ test-utils = []
 workspace = true
 
 [dependencies]
+kvm-core.workspace = true
+kvm-event.workspace = true
 kvm-proto.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -25,6 +27,5 @@ serde_json.workspace = true
 if-addrs = "0.16"
 
 [dev-dependencies]
-kvm-event.workspace = true
 kvm-transport = { path = ".", features = ["test-utils"] }
 tracing-subscriber.workspace = true

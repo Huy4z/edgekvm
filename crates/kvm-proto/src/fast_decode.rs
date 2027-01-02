@@ -1,11 +1,12 @@
 //! 快通道帧解析：帧头校验与负载分派。
 
-use kvm_event::{InputEvent, ScrollAxis};
+use kvm_event::{DeviceId, InputEvent, ScrollAxis};
+use kvm_layout::ScreenId;
 
 use crate::fast::{Frame, ty};
 use crate::types::{
-    ControlChannel, DeviceId, EdgeSide, FieldError, RevokeReason, ScreenId, WireDisplayGroup, WireGroupPlacement,
-    WireMember, parse,
+    FieldError, WireControlChannel, WireDisplayGroup, WireEdgeSide, WireGroupPlacement, WireMember, WireRevokeReason,
+    parse,
 };
 use crate::{HEADER_LEN, MAX_FAST_FRAME_PAYLOAD, ProtoError};
 
@@ -97,7 +98,7 @@ pub fn decode_payload(t: u8, p: &[u8]) -> Result<Frame, ProtoError> {
             Ok(Frame::PointerEnter {
                 serial: r.u32()?,
                 target_screen: ScreenId(r.string()?),
-                entry_edge: EdgeSide::from_wire(r.u8()?)?,
+                entry_edge: WireEdgeSide::try_from(r.u8()?)?.into(),
                 norm_pos_milli: r.u16()?,
             })
         }),
@@ -108,16 +109,16 @@ pub fn decode_payload(t: u8, p: &[u8]) -> Result<Frame, ProtoError> {
         ty::FOCUS_RELEASE => parse(t, p, |r| Ok(Frame::FocusRelease { serial: r.u32()? })),
         ty::CONTROL_REVOKED => parse(t, p, |r| {
             Ok(Frame::ControlRevoked {
-                channel: ControlChannel::from_wire(r.u8()?)?,
+                channel: WireControlChannel::try_from(r.u8()?)?.into(),
                 serial: r.u32()?,
-                reason: RevokeReason::from_wire(r.u8()?)?,
+                reason: WireRevokeReason::try_from(r.u8()?)?.into(),
             })
         }),
         ty::HANDOFF => parse(t, p, |r| {
             Ok(Frame::Handoff {
                 target_device: DeviceId(r.bytes32()?),
                 target_screen: ScreenId(r.string()?),
-                entry_edge: EdgeSide::from_wire(r.u8()?)?,
+                entry_edge: WireEdgeSide::try_from(r.u8()?)?.into(),
                 norm_pos_milli: r.u16()?,
             })
         }),

@@ -4,7 +4,7 @@ use std::sync::{Arc, RwLock};
 
 use kvm_event::{InputEvent, ScrollAxis};
 use kvm_layout::DisplayGroup;
-use kvm_proto::ScreenId;
+use kvm_layout::ScreenId;
 use tracing::debug;
 
 use super::edge_portal_planner::screen_local_to_desktop_global;

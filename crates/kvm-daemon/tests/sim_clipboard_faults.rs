@@ -5,12 +5,11 @@ mod sim_harness;
 
 use std::time::{Duration, Instant};
 
-use kvm_core::{FocusMode, LocalSwitches};
+use kvm_core::{DEFAULT_CLIPBOARD_MAX_BYTES, FocusMode, LocalSwitches};
 use kvm_daemon::{DaemonEvent, DaemonStateFile, RoutingPatch};
 use kvm_event::InputEvent;
 use kvm_event::keycode::KEY_A;
-use kvm_layout::Screen;
-use kvm_proto::{DEFAULT_CLIPBOARD_MAX_BYTES, ScreenId, ScreenKind};
+use kvm_layout::{Screen, ScreenId, ScreenKind};
 use kvm_transport::InMemoryDiscoveryHub;
 use sim_harness::{
     SimNode, arrange_horizontal_line, default_screen_1080p, fast_sim_config, pair_nodes, temp_config_dir,

@@ -36,7 +36,7 @@ fn ordered_pair() -> (Identity, Identity) {
     if first.fingerprint.device_id().0 < second.fingerprint.device_id().0 { (first, second) } else { (second, first) }
 }
 
-async fn wait_until_disconnected(pool: &PeerPool, peer_id: kvm_proto::DeviceId, timeout: Duration) {
+async fn wait_until_disconnected(pool: &PeerPool, peer_id: kvm_event::DeviceId, timeout: Duration) {
     let deadline = tokio::time::Instant::now() + timeout;
     while pool.is_connected(peer_id) {
         assert!(tokio::time::Instant::now() < deadline, "timed out waiting for disconnect of {peer_id:?}");
@@ -65,7 +65,7 @@ async fn inbox_backpressure_disconnects_only_the_flooding_peer_not_innocent_peer
     // 无辜设备 C 的帧仍能被 M 接收且 C 保持连接。
     let m_identity = Identity::generate().unwrap();
     let m_id = m_identity.fingerprint.device_id();
-    let less_than = |limit: kvm_proto::DeviceId| loop {
+    let less_than = |limit: kvm_event::DeviceId| loop {
         let candidate = Identity::generate().unwrap();
         if candidate.fingerprint.device_id().0 < limit.0 {
             return candidate;
@@ -385,6 +385,14 @@ async fn slow_channel_event_queue_overflow_closes_channel_so_waiter_finishes() {
     // 第 9 份完成时会撑满事件队列并关闭慢通道，等待方最终看到 None 而不是无限悬挂。
     for rev in 0..10u64 {
         sender.send_clipboard(rev, a.id, b"payload").await.unwrap();
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !receiver.is_event_stream_closed() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "slow reader must close event stream once 8-slot queue overflows"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     let mut got_completed = 0usize;
     let mut saw_end = false;

@@ -18,7 +18,8 @@ use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use kvm_proto::{DeviceId, Frame};
+use kvm_event::DeviceId;
+use kvm_proto::Frame;
 use tokio::net::ToSocketAddrs;
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio::task::JoinHandle;
