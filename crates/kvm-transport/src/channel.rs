@@ -6,7 +6,8 @@
 
 use std::net::SocketAddr;
 
-use kvm_proto::{DeviceId, Frame, HEADER_LEN, decode_header, decode_payload};
+use kvm_event::DeviceId;
+use kvm_proto::{Frame, HEADER_LEN, decode_header, decode_payload};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;

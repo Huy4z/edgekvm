@@ -6,10 +6,11 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use kvm_event::DeviceId;
 use kvm_layout::{
-    Axis, DisplayGroup, LayoutConfig, PlacedGroup, Screen, SharedEdge, SnapKind, compute_shared_edges, snap_and_resolve,
+    Axis, DisplayGroup, EdgeSide, LayoutConfig, PlacedGroup, Screen, ScreenId, ScreenKind, SharedEdge, SnapKind,
+    compute_shared_edges, snap_and_resolve,
 };
-use kvm_proto::{DeviceId, EdgeSide, ScreenId, ScreenKind};
 use serde_json::Value;
 
 const FIXTURE: &str = include_str!("fixtures/canvas_geom_golden.json");

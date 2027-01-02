@@ -4,7 +4,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kvm_proto::{ChannelRole, DeviceId, Frame};
+use kvm_event::DeviceId;
+use kvm_proto::{ChannelRole, Frame};
 use kvm_transport::{
     DisconnectReason, Identity, PeerEvent, PeerPool, PeerPoolConfig, PeerTransport, TcpTlsBackend, TransportBackend,
     TransportContext, TrustedSet,

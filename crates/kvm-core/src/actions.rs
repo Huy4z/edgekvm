@@ -1,9 +1,10 @@
 //! 信任设备群状态机输出动作（不直接执行网络或系统 IO，由上层统一落地）。
 
-use kvm_event::InputEvent;
-use kvm_proto::{ClipboardRejectReason, ControlChannel, DeviceId, Frame, RevokeReason, ScreenId, WireMember};
+use kvm_event::{DeviceId, InputEvent};
+use kvm_layout::ScreenId;
 
 use crate::layout_sync::LayoutConflictNotice;
+use crate::message::{ClipboardRejectReason, ControlChannel, GroupMember, PeerMessage, RevokeReason};
 
 /// 本机物理键鼠的独立抓取掩码。
 ///
@@ -22,7 +23,6 @@ impl GrabMask {
 /// 断开某台远端设备连接的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerDisconnectReason {
-    HeartbeatTimeout,
     Backpressure,
     VersionMismatch(u16),
     Revoked,
@@ -34,8 +34,8 @@ pub enum PeerDisconnectReason {
 /// `PeerGroupEngine` 吐出的纯逻辑动作，由上层网络与平台模块执行。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreAction {
-    /// 向指定远端设备发送一帧快通道消息。
-    Send { to: DeviceId, frame: Frame },
+    /// 向指定远端设备发送一条领域对等消息（由协议层编码为快通道帧）。
+    Send { to: DeviceId, message: PeerMessage },
     /// 向本机操作系统注入一条输入事件。
     Inject(InputEvent),
     /// 把本机系统光标绝对定位到指定屏幕内坐标（用于跨边入口落点与防回弹偏移）。
@@ -47,7 +47,7 @@ pub enum CoreAction {
     /// 全局排布并发编辑被更高版本快照覆盖时的温和冲突提示。
     LayoutConflict(LayoutConflictNotice),
     /// 群内其他设备引入的新成员正在等待本机人工审批。
-    PendingPeerApproval(WireMember),
+    PendingPeerApproval(GroupMember),
     /// 本机正在进行的远端控制被对端收回（被抢占、对端本地动手或对端关闭入站控制）。
     ControlRevokedNotice { peer: DeviceId, channel: ControlChannel, reason: RevokeReason },
     /// 通知慢通道向对端发送本机指定版本的文本剪贴板正文。

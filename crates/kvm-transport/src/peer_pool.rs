@@ -7,7 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kvm_proto::{DEFAULT_CLIPBOARD_MAX_BYTES, DeviceId, Frame};
+use kvm_event::DeviceId;
+use kvm_proto::{DEFAULT_CLIPBOARD_MAX_BYTES, Frame};
 use tokio::net::ToSocketAddrs;
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;

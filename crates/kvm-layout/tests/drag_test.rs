@@ -1,8 +1,7 @@
 mod common;
 
 use common::*;
-use kvm_layout::{LayoutError, SnapKind, Workspace};
-use kvm_proto::ScreenKind;
+use kvm_layout::{LayoutError, ScreenKind, SnapKind, Workspace};
 
 fn new_ws() -> Workspace {
     Workspace::with_config(1, dev(0), cfg())

@@ -1,38 +1,51 @@
-//! `PeerGroupEngine` 的入站帧分发、抢占裁决、同时进入对冲与一跳移交。
+//! `PeerGroupEngine` 的入站领域消息分发、抢占裁决、同时进入对冲与一跳移交。
 
 use std::cmp::Ordering;
 use std::time::Instant;
 
-use kvm_event::InputEvent;
-use kvm_proto::{ControlChannel, DeviceId, EdgeSide, Frame, PROTOCOL_VERSION, RevokeReason, ScreenId};
+use kvm_event::{DeviceId, InputEvent};
+use kvm_layout::{EdgeSide, ScreenId};
 
+use super::{IncomingPointerCursor, PeerGroupEngine, PointerTarget};
 use crate::actions::{CoreAction, PeerDisconnectReason};
-use crate::engine::PeerGroupEngine;
 use crate::key_guard::channel_for_event;
 use crate::layout_sync::{DigestOutcome, LayoutSyncOutcome};
-use crate::peer_group::IncomingPointerCursor;
-use crate::routing::{FocusMode, MotionStep, map_entry_to_screen, step_pointer_on_workspace};
+use crate::message::{ControlChannel, PEER_PROTOCOL_VERSION, PeerMessage, RevokeReason};
+use crate::routing::{FocusMode, MotionStep, PointerStepInput, map_entry_to_screen, step_pointer_on_workspace};
 
 impl PeerGroupEngine {
-    /// 处理来自远端设备 `from` 的一帧快通道消息。
-    pub fn on_frame(&mut self, from: DeviceId, frame: Frame, now: Instant) -> Vec<CoreAction> {
+    /// 校验入站消息来源权限（撤销墓碑、待审批与已连接门禁）。
+    fn admit_incoming_peer(&mut self, from: DeviceId, now: Instant) -> Result<(), Vec<CoreAction>> {
         if self.membership.is_revoked(&from) {
-            return self.disconnect_peer_internal(from, PeerDisconnectReason::Revoked, now);
+            return Err(self.disconnect_peer_internal(from, PeerDisconnectReason::Revoked, now));
         }
         if self.membership.is_pending_approval(&from) {
-            return self.disconnect_peer_internal(from, PeerDisconnectReason::PendingApproval, now);
+            return Err(self.disconnect_peer_internal(from, PeerDisconnectReason::PendingApproval, now));
         }
         if !self.is_peer_connected(&from) {
-            return Vec::new();
+            return Err(Vec::new());
         }
-        if let Some(peer) = self.peers.get_mut(&from.0) {
-            peer.last_rx = now;
+        Ok(())
+    }
+
+    /// 收到无法映射为当前领域消息的远端帧（如旧版单连接帧）时，仍执行撤销/待审批断连门禁。
+    pub fn on_unsupported_message(&mut self, from: DeviceId, now: Instant) -> Vec<CoreAction> {
+        match self.admit_incoming_peer(from, now) {
+            Ok(()) => Vec::new(),
+            Err(actions) => actions,
+        }
+    }
+
+    /// 处理来自远端设备 `from` 的一条领域对等消息。
+    pub fn on_message(&mut self, from: DeviceId, message: PeerMessage, now: Instant) -> Vec<CoreAction> {
+        if let Err(actions) = self.admit_incoming_peer(from, now) {
+            return actions;
         }
 
         let mut out = Vec::new();
-        match frame {
-            Frame::PeerHello { version, capabilities, device_id, .. } => {
-                if version != PROTOCOL_VERSION || device_id != from {
+        match message {
+            PeerMessage::PeerHello { version, capabilities, device_id, .. } => {
+                if version != PEER_PROTOCOL_VERSION || device_id != from {
                     return self.disconnect_peer_internal(from, PeerDisconnectReason::VersionMismatch(version), now);
                 }
                 if let Some(peer) = self.peers.get_mut(&from.0) {
@@ -40,20 +53,10 @@ impl PeerGroupEngine {
                     peer.capabilities = capabilities;
                 }
             }
-            Frame::Ping { nonce } => out.push(CoreAction::Send { to: from, frame: Frame::Pong { nonce } }),
-            Frame::Pong { nonce } => {
-                if let Some(peer) = self.peers.get_mut(&from.0)
-                    && let Some((n, sent_at)) = peer.ping_inflight
-                    && n == nonce
-                {
-                    peer.rtt = Some(now.saturating_duration_since(sent_at));
-                    peer.ping_inflight = None;
-                }
-            }
-            Frame::PointerEnter { serial, target_screen, entry_edge, norm_pos_milli } => {
+            PeerMessage::PointerEnter { serial, target_screen, entry_edge, norm_pos_milli } => {
                 self.on_incoming_pointer_enter(from, serial, target_screen, entry_edge, norm_pos_milli, &mut out);
             }
-            Frame::PointerLeave { serial } => {
+            PeerMessage::PointerLeave { serial } => {
                 if self.incoming_pointer_lease == Some((from, serial)) {
                     for ev in self.inbound_keys.release_channel(from, ControlChannel::Pointer) {
                         out.push(CoreAction::Inject(ev));
@@ -62,10 +65,10 @@ impl PeerGroupEngine {
                     self.incoming_pointer_cursor = None;
                 }
             }
-            Frame::FocusAcquire { serial, target_screen } => {
+            PeerMessage::FocusAcquire { serial, target_screen } => {
                 self.on_incoming_focus_acquire(from, serial, target_screen, &mut out);
             }
-            Frame::FocusRelease { serial } => {
+            PeerMessage::FocusRelease { serial } => {
                 if self.incoming_keyboard_lease == Some((from, serial)) {
                     for ev in self.inbound_keys.release_channel(from, ControlChannel::Keyboard) {
                         out.push(CoreAction::Inject(ev));
@@ -74,19 +77,21 @@ impl PeerGroupEngine {
                     self.incoming_focused_screen = None;
                 }
             }
-            Frame::ControlRevoked { channel, serial, reason } => {
+            PeerMessage::ControlRevoked { channel, serial, reason } => {
                 self.on_control_revoked(from, channel, serial, reason, &mut out);
             }
-            Frame::Handoff { target_device, target_screen, entry_edge, norm_pos_milli } => {
-                self.on_handoff(from, target_device, target_screen, entry_edge, norm_pos_milli, now, &mut out);
+            PeerMessage::Handoff { target_device, target_screen, entry_edge, norm_pos_milli } => {
+                let target =
+                    PointerTarget { device_id: target_device, screen_id: target_screen, entry_edge, norm_pos_milli };
+                self.on_handoff(from, target, now, &mut out);
             }
-            Frame::Input { event, .. } => self.on_incoming_input(from, event, &mut out),
-            Frame::Ack { .. } => {}
-            Frame::DisplayGroupUpdate(wire) => {
-                let res = if wire.device_id == from {
-                    self.layout_sync.apply_remote_display_group(from, wire)
-                } else if wire.device_id != self.local_device && !self.is_peer_connected(&wire.device_id) {
-                    self.layout_sync.apply_cached_display_group(wire)
+            PeerMessage::Input { event, .. } => self.on_incoming_input(from, event, &mut out),
+            PeerMessage::Ack { .. } => {}
+            PeerMessage::DisplayGroupUpdate(group) => {
+                let res = if group.device_id == from {
+                    self.layout_sync.apply_remote_display_group(from, group)
+                } else if group.device_id != self.local_device && !self.is_peer_connected(&group.device_id) {
+                    self.layout_sync.apply_cached_display_group(group)
                 } else {
                     Ok(crate::layout_sync::DisplayGroupOutcome::RejectedWrongAuthor)
                 };
@@ -94,44 +99,46 @@ impl PeerGroupEngine {
                     self.ensure_valid_pointer_focus(&mut out);
                 }
             }
-            Frame::LayoutSnapshot { rev, author_id, groups } => {
-                match self.layout_sync.apply_remote_snapshot(rev, author_id, groups) {
-                    LayoutSyncOutcome::Accepted { forward, conflict } => {
-                        out.extend(self.broadcast_frame(forward, Some(from)));
-                        if let Some(notice) = conflict {
-                            out.push(CoreAction::LayoutConflict(notice));
-                        }
-                        self.ensure_valid_pointer_focus(&mut out);
+            PeerMessage::LayoutSnapshot(snapshot) => match self.layout_sync.apply_remote_snapshot(snapshot) {
+                LayoutSyncOutcome::Accepted { forward, conflict } => {
+                    out.extend(self.broadcast_message(forward, Some(from)));
+                    if let Some(notice) = conflict {
+                        out.push(CoreAction::LayoutConflict(notice));
                     }
-                    LayoutSyncOutcome::LocalNewer { reply } => out.push(CoreAction::Send { to: from, frame: reply }),
-                    LayoutSyncOutcome::Ignored | LayoutSyncOutcome::RejectedInvalid(_) => {}
+                    self.ensure_valid_pointer_focus(&mut out);
                 }
-            }
-            Frame::LayoutDigest { rev, author_id, sha256 } => {
+                LayoutSyncOutcome::LocalNewer { reply } => out.push(CoreAction::Send { to: from, message: reply }),
+                LayoutSyncOutcome::Ignored | LayoutSyncOutcome::RejectedInvalid(_) => {}
+            },
+            PeerMessage::LayoutDigest { rev, author_id, sha256 } => {
                 match self.layout_sync.on_remote_digest(rev, author_id, sha256) {
                     DigestOutcome::UpToDate => {}
                     DigestOutcome::NeedSnapshot(req) | DigestOutcome::LocalNewer(req) => {
-                        out.push(CoreAction::Send { to: from, frame: req });
+                        out.push(CoreAction::Send { to: from, message: req });
                     }
                 }
             }
-            Frame::LayoutRequest => {
-                out.push(CoreAction::Send { to: from, frame: self.layout_sync.snapshot_frame() });
+            PeerMessage::LayoutRequest => {
+                out.push(CoreAction::Send { to: from, message: self.layout_sync.snapshot_message() });
             }
-            Frame::MembershipSync { rev, author_id, members } => {
+            PeerMessage::MembershipSync { rev, author_id, members } => {
                 self.on_membership_sync(from, rev, author_id, members, now, &mut out);
             }
-            Frame::ClipboardOffer { rev, owner, byte_len, sha256 } => {
-                let _ =
-                    self.clipboard.on_remote_offer(rev, owner, byte_len, sha256, self.switches.can_sync_clipboard());
+            PeerMessage::ClipboardOffer(meta) => {
+                let _ = self.clipboard.on_remote_offer(
+                    meta.rev,
+                    meta.owner,
+                    meta.byte_len,
+                    meta.sha256,
+                    self.switches.can_sync_clipboard(),
+                );
             }
-            Frame::ClipboardFetch { rev, owner } => {
+            PeerMessage::ClipboardFetch { rev, owner } => {
                 match self.clipboard.can_serve_fetch(rev, owner, self.switches.can_sync_clipboard()) {
                     Ok(()) => out.push(CoreAction::ServeClipboard { to: from, rev }),
                     Err(reason) => out.push(CoreAction::RejectClipboard { to: from, rev, reason }),
                 }
             }
-            Frame::Hello { .. } | Frame::Enter { .. } | Frame::Leave { .. } => {}
         }
 
         self.sync_grab_mask(&mut out);
@@ -153,7 +160,8 @@ impl PeerGroupEngine {
             return Vec::new();
         }
         let mut out = Vec::new();
-        self.emit_handoff_to_controller(controller, target_device, target_screen, entry_edge, norm_pos_milli, &mut out);
+        let target = PointerTarget { device_id: target_device, screen_id: target_screen, entry_edge, norm_pos_milli };
+        self.emit_handoff_to_controller(controller, target, &mut out);
         out
     }
 
@@ -169,7 +177,7 @@ impl PeerGroupEngine {
         if !self.switches.can_accept_incoming_control() {
             out.push(CoreAction::Send {
                 to: from,
-                frame: Frame::ControlRevoked {
+                message: PeerMessage::ControlRevoked {
                     channel: ControlChannel::Pointer,
                     serial,
                     reason: RevokeReason::Disabled,
@@ -183,7 +191,7 @@ impl PeerGroupEngine {
                 Ordering::Greater => {
                     out.push(CoreAction::Send {
                         to: from,
-                        frame: Frame::ControlRevoked {
+                        message: PeerMessage::ControlRevoked {
                             channel: ControlChannel::Pointer,
                             serial,
                             reason: RevokeReason::Preempted,
@@ -206,7 +214,7 @@ impl PeerGroupEngine {
             }
             out.push(CoreAction::Send {
                 to: old_peer,
-                frame: Frame::ControlRevoked {
+                message: PeerMessage::ControlRevoked {
                     channel: ControlChannel::Pointer,
                     serial: old_serial,
                     reason: RevokeReason::Preempted,
@@ -226,7 +234,7 @@ impl PeerGroupEngine {
                 y: landing.local_xy.1,
             });
         }
-        out.push(CoreAction::Send { to: from, frame: Frame::Ack { serial } });
+        out.push(CoreAction::Send { to: from, message: PeerMessage::Ack { serial } });
     }
 
     fn on_incoming_focus_acquire(
@@ -239,7 +247,7 @@ impl PeerGroupEngine {
         if !self.switches.can_accept_incoming_control() {
             out.push(CoreAction::Send {
                 to: from,
-                frame: Frame::ControlRevoked {
+                message: PeerMessage::ControlRevoked {
                     channel: ControlChannel::Keyboard,
                     serial,
                     reason: RevokeReason::Disabled,
@@ -253,7 +261,7 @@ impl PeerGroupEngine {
                 Ordering::Greater => {
                     out.push(CoreAction::Send {
                         to: from,
-                        frame: Frame::ControlRevoked {
+                        message: PeerMessage::ControlRevoked {
                             channel: ControlChannel::Keyboard,
                             serial,
                             reason: RevokeReason::Preempted,
@@ -276,7 +284,7 @@ impl PeerGroupEngine {
             }
             out.push(CoreAction::Send {
                 to: old_peer,
-                frame: Frame::ControlRevoked {
+                message: PeerMessage::ControlRevoked {
                     channel: ControlChannel::Keyboard,
                     serial: old_serial,
                     reason: RevokeReason::Preempted,
@@ -286,7 +294,7 @@ impl PeerGroupEngine {
 
         self.incoming_keyboard_lease = Some((from, serial));
         self.incoming_focused_screen = Some(target_screen);
-        out.push(CoreAction::Send { to: from, frame: Frame::Ack { serial } });
+        out.push(CoreAction::Send { to: from, message: PeerMessage::Ack { serial } });
         out.extend(self.request_clipboard_fetch());
     }
 
@@ -317,26 +325,20 @@ impl PeerGroupEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn on_handoff(
-        &mut self,
-        from: DeviceId,
-        target_device: DeviceId,
-        target_screen: ScreenId,
-        entry_edge: EdgeSide,
-        norm_pos_milli: u16,
-        now: Instant,
-        out: &mut Vec<CoreAction>,
-    ) {
+    fn on_handoff(&mut self, from: DeviceId, target: PointerTarget, now: Instant, out: &mut Vec<CoreAction>) {
         if self.routing.pointer_device != from {
             return;
         }
         self.release_outbound_pointer(true, now, out);
 
-        if target_device == self.local_device {
-            if let Some(landing) =
-                map_entry_to_screen(self.workspace(), &self.local_device, &target_screen, entry_edge, norm_pos_milli)
-            {
+        if target.device_id == self.local_device {
+            if let Some(landing) = map_entry_to_screen(
+                self.workspace(),
+                &self.local_device,
+                &target.screen_id,
+                target.entry_edge,
+                target.norm_pos_milli,
+            ) {
                 self.routing.pointer_device = self.local_device;
                 self.routing.pointer_screen = landing.screen_id.clone();
                 self.routing.pointer_xy = landing.world_xy;
@@ -358,19 +360,18 @@ impl PeerGroupEngine {
             return;
         }
 
-        if self.switches.can_share_outbound() && self.is_peer_connected(&target_device) {
-            let world_xy =
-                map_entry_to_screen(self.workspace(), &target_device, &target_screen, entry_edge, norm_pos_milli)
-                    .map_or((0, 0), |l| l.world_xy);
-            self.switch_pointer_to(
-                target_device,
-                target_screen.clone(),
-                entry_edge,
-                norm_pos_milli,
-                world_xy,
-                now,
-                out,
-            );
+        if self.switches.can_share_outbound() && self.is_peer_connected(&target.device_id) {
+            let world_xy = map_entry_to_screen(
+                self.workspace(),
+                &target.device_id,
+                &target.screen_id,
+                target.entry_edge,
+                target.norm_pos_milli,
+            )
+            .map_or((0, 0), |l| l.world_xy);
+            let target_device = target.device_id;
+            let target_screen = target.screen_id.clone();
+            self.switch_pointer_to(target, world_xy, now, out);
             if self.routing.focus_mode == FocusMode::Follow {
                 self.request_focus_switch(target_device, target_screen, now, out);
             }
@@ -393,22 +394,15 @@ impl PeerGroupEngine {
         if let InputEvent::MouseMotion { dx, dy } = event
             && let Some(cursor) = self.incoming_pointer_cursor.clone()
         {
-            let mut dummy_edge = None;
-            let mut dummy_prog = 0;
-            let step = step_pointer_on_workspace(
-                self.workspace(),
-                &self.local_device,
-                &cursor.screen_id,
-                cursor.world_xy,
-                dx,
-                dy,
-                false,
-                self.inbound_keys.has_pressed(from, ControlChannel::Pointer),
-                false,
-                1,
-                &mut dummy_edge,
-                &mut dummy_prog,
-            );
+            let input = PointerStepInput {
+                device_id: &self.local_device,
+                screen_id: &cursor.screen_id,
+                from: cursor.world_xy,
+                delta: (dx, dy),
+                focus_locked: false,
+                held_button: self.inbound_keys.has_pressed(from, ControlChannel::Pointer),
+            };
+            let step = step_pointer_on_workspace(self.workspace(), input, None);
             match step {
                 MotionStep::Stay { screen_id, world_xy } => {
                     self.incoming_pointer_cursor = Some(IncomingPointerCursor { screen_id, world_xy });
@@ -420,14 +414,13 @@ impl PeerGroupEngine {
                         Some(IncomingPointerCursor { screen_id: cursor.screen_id, world_xy });
                 }
                 MotionStep::Crossed(crossing) => {
-                    self.emit_handoff_to_controller(
-                        from,
-                        crossing.to.device_id,
-                        crossing.to.screen_id,
-                        crossing.to.side,
-                        crossing.norm_pos_milli,
-                        out,
-                    );
+                    let target = PointerTarget {
+                        device_id: crossing.to.device_id,
+                        screen_id: crossing.to.screen_id,
+                        entry_edge: crossing.to.side,
+                        norm_pos_milli: crossing.norm_pos_milli,
+                    };
+                    self.emit_handoff_to_controller(from, target, out);
                 }
             }
         }

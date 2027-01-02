@@ -1,8 +1,9 @@
 mod common;
 
 use common::*;
-use kvm_layout::{Axis, compute_shared_edges, outer_contour_segments, outer_contour_segments_at};
-use kvm_proto::{EdgeSide, ScreenId, ScreenKind};
+use kvm_layout::{
+    Axis, EdgeSide, ScreenId, ScreenKind, compute_shared_edges, outer_contour_segments, outer_contour_segments_at,
+};
 
 fn inverted_t() -> kvm_layout::DisplayGroup {
     group(

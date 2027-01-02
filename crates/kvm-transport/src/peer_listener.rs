@@ -9,7 +9,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kvm_proto::{ALPN_BUSINESS, ALPN_PAIRING, ChannelRole, DeviceId};
+use kvm_event::DeviceId;
+use kvm_proto::{ALPN_BUSINESS, ALPN_PAIRING, ChannelRole};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::sync::{Mutex, Semaphore, mpsc};

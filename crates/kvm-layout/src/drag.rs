@@ -1,6 +1,6 @@
 //! 拖拽磁吸、边角对齐、严格防重叠推开与悬空判定。
 
-use kvm_proto::DeviceId;
+use kvm_event::DeviceId;
 
 use crate::config::LayoutConfig;
 use crate::display_group::DisplayGroup;

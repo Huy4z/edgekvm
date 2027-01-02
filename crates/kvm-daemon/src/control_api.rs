@@ -2,7 +2,7 @@
 
 use std::net::SocketAddr;
 
-use kvm_proto::{DeviceId, OsKind};
+use kvm_event::{DeviceId, OsKind};
 use kvm_transport::{DiscoveredPeer, DiscoveryReport};
 use serde::{Deserialize, Serialize};
 

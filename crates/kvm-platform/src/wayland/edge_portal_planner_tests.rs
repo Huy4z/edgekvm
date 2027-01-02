@@ -1,6 +1,7 @@
 use super::*;
+use kvm_event::DeviceId;
+use kvm_layout::ScreenKind;
 use kvm_layout::{Screen, outer_contour_segments};
-use kvm_proto::{DeviceId, ScreenKind};
 
 fn screen(id: &str, x: i32, y: i32, w: i32, h: i32, scale_milli: u32) -> Screen {
     Screen { id: ScreenId::from(id), x, y, w, h, scale_milli, kind: ScreenKind::External }

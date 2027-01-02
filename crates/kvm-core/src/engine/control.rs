@@ -2,11 +2,12 @@
 
 use std::time::{Duration, Instant};
 
-use kvm_event::InputEvent;
-use kvm_proto::{ControlChannel, DeviceId, EdgeSide, Frame, RevokeReason, ScreenId};
+use kvm_event::{DeviceId, InputEvent};
+use kvm_layout::{EdgeSide, ScreenId};
 
+use super::{PeerGroupEngine, PointerTarget};
 use crate::actions::{CoreAction, PeerDisconnectReason};
-use crate::engine::PeerGroupEngine;
+use crate::message::{ControlChannel, PeerMessage, RevokeReason};
 use crate::routing::{
     DEFAULT_EDGE_BUFFER_THRESHOLD, FocusMode, map_entry_to_screen, primary_screen_center, screen_world_rect,
 };
@@ -71,15 +72,13 @@ impl PeerGroupEngine {
             map_entry_to_screen(self.workspace(), &other.device_id, &other.screen_id, other.side, norm_pos_milli)
                 .map_or((0, 0), |l| l.world_xy);
         let mut out = Vec::new();
-        self.switch_pointer_to(
-            other.device_id,
-            other.screen_id.clone(),
-            other.side,
+        let target = PointerTarget {
+            device_id: other.device_id,
+            screen_id: other.screen_id.clone(),
+            entry_edge: other.side,
             norm_pos_milli,
-            world_xy,
-            now,
-            &mut out,
-        );
+        };
+        self.switch_pointer_to(target, world_xy, now, &mut out);
         if self.routing.focus_mode == FocusMode::Follow {
             self.request_focus_switch(other.device_id, other.screen_id, now, &mut out);
         }
@@ -87,13 +86,10 @@ impl PeerGroupEngine {
         out
     }
 
-    pub(crate) fn emit_handoff_to_controller(
+    pub(super) fn emit_handoff_to_controller(
         &mut self,
         controller: DeviceId,
-        target_device: DeviceId,
-        target_screen: ScreenId,
-        entry_edge: EdgeSide,
-        norm_pos_milli: u16,
+        target: PointerTarget,
         out: &mut Vec<CoreAction>,
     ) {
         for ev in self.inbound_keys.release_channel(controller, ControlChannel::Pointer) {
@@ -103,11 +99,16 @@ impl PeerGroupEngine {
         self.incoming_pointer_cursor = None;
         out.push(CoreAction::Send {
             to: controller,
-            frame: Frame::Handoff { target_device, target_screen, entry_edge, norm_pos_milli },
+            message: PeerMessage::Handoff {
+                target_device: target.device_id,
+                target_screen: target.screen_id,
+                entry_edge: target.entry_edge,
+                norm_pos_milli: target.norm_pos_milli,
+            },
         });
     }
 
-    pub(crate) fn request_focus_switch(
+    pub(super) fn request_focus_switch(
         &mut self,
         target_device: DeviceId,
         target_screen: ScreenId,
@@ -125,7 +126,7 @@ impl PeerGroupEngine {
         self.apply_focus_switch(target_device, target_screen, now, out);
     }
 
-    pub(crate) fn try_complete_pending_focus(&mut self, now: Instant, out: &mut Vec<CoreAction>) {
+    pub(super) fn try_complete_pending_focus(&mut self, now: Instant, out: &mut Vec<CoreAction>) {
         if self.held.has_held_keys() {
             return;
         }
@@ -138,7 +139,7 @@ impl PeerGroupEngine {
         self.apply_focus_switch(target_device, target_screen, now, out);
     }
 
-    pub(crate) fn apply_focus_switch(
+    pub(super) fn apply_focus_switch(
         &mut self,
         target_device: DeviceId,
         target_screen: ScreenId,
@@ -152,7 +153,10 @@ impl PeerGroupEngine {
             if target_device != self.local_device {
                 let serial = self.alloc_serial();
                 self.outbound_keyboard_serial = serial;
-                out.push(CoreAction::Send { to: target_device, frame: Frame::FocusAcquire { serial, target_screen } });
+                out.push(CoreAction::Send {
+                    to: target_device,
+                    message: PeerMessage::FocusAcquire { serial, target_screen },
+                });
             } else {
                 out.extend(self.request_clipboard_fetch());
             }
@@ -161,37 +165,38 @@ impl PeerGroupEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn switch_pointer_to(
+    pub(super) fn switch_pointer_to(
         &mut self,
-        target_device: DeviceId,
-        target_screen: ScreenId,
-        entry_edge: EdgeSide,
-        norm_pos_milli: u16,
+        target: PointerTarget,
         world_xy: (i32, i32),
         now: Instant,
         out: &mut Vec<CoreAction>,
     ) {
-        if self.routing.pointer_device != target_device {
+        if self.routing.pointer_device != target.device_id {
             self.release_outbound_pointer(true, now, out);
-            self.routing.pointer_device = target_device;
-            self.routing.pointer_screen = target_screen.clone();
+            self.routing.pointer_device = target.device_id;
+            self.routing.pointer_screen = target.screen_id.clone();
             self.routing.pointer_xy = world_xy;
-            if target_device != self.local_device {
+            if target.device_id != self.local_device {
                 let serial = self.alloc_serial();
                 self.outbound_pointer_serial = serial;
                 out.push(CoreAction::Send {
-                    to: target_device,
-                    frame: Frame::PointerEnter { serial, target_screen, entry_edge, norm_pos_milli },
+                    to: target.device_id,
+                    message: PeerMessage::PointerEnter {
+                        serial,
+                        target_screen: target.screen_id,
+                        entry_edge: target.entry_edge,
+                        norm_pos_milli: target.norm_pos_milli,
+                    },
                 });
             }
         } else {
-            self.routing.pointer_screen = target_screen;
+            self.routing.pointer_screen = target.screen_id;
             self.routing.pointer_xy = world_xy;
         }
     }
 
-    pub(crate) fn release_outbound_pointer(&mut self, notify_peer: bool, now: Instant, out: &mut Vec<CoreAction>) {
+    pub(super) fn release_outbound_pointer(&mut self, notify_peer: bool, now: Instant, out: &mut Vec<CoreAction>) {
         let old_peer = self.routing.pointer_device;
         if old_peer == self.local_device {
             return;
@@ -199,16 +204,16 @@ impl PeerGroupEngine {
         let releases = self.outbound_keys.release_channel(old_peer, ControlChannel::Pointer);
         if notify_peer && self.is_peer_connected(&old_peer) {
             for ev in releases {
-                out.push(self.make_input_frame(old_peer, ev, now));
+                out.push(self.make_input_message(old_peer, ev, now));
             }
             out.push(CoreAction::Send {
                 to: old_peer,
-                frame: Frame::PointerLeave { serial: self.outbound_pointer_serial },
+                message: PeerMessage::PointerLeave { serial: self.outbound_pointer_serial },
             });
         }
     }
 
-    pub(crate) fn release_outbound_keyboard(&mut self, notify_peer: bool, now: Instant, out: &mut Vec<CoreAction>) {
+    pub(super) fn release_outbound_keyboard(&mut self, notify_peer: bool, now: Instant, out: &mut Vec<CoreAction>) {
         let old_peer = self.routing.focused_device;
         if old_peer == self.local_device {
             return;
@@ -216,16 +221,16 @@ impl PeerGroupEngine {
         let releases = self.outbound_keys.release_channel(old_peer, ControlChannel::Keyboard);
         if notify_peer && self.is_peer_connected(&old_peer) {
             for ev in releases {
-                out.push(self.make_input_frame(old_peer, ev, now));
+                out.push(self.make_input_message(old_peer, ev, now));
             }
             out.push(CoreAction::Send {
                 to: old_peer,
-                frame: Frame::FocusRelease { serial: self.outbound_keyboard_serial },
+                message: PeerMessage::FocusRelease { serial: self.outbound_keyboard_serial },
             });
         }
     }
 
-    pub(crate) fn revoke_incoming_lease(
+    pub(super) fn revoke_incoming_lease(
         &mut self,
         channel: ControlChannel,
         reason: RevokeReason,
@@ -248,16 +253,16 @@ impl PeerGroupEngine {
             out.push(CoreAction::Inject(ev));
         }
         if self.is_peer_connected(&peer) {
-            out.push(CoreAction::Send { to: peer, frame: Frame::ControlRevoked { channel, serial, reason } });
+            out.push(CoreAction::Send { to: peer, message: PeerMessage::ControlRevoked { channel, serial, reason } });
         }
     }
 
-    pub(crate) fn reclaim_all_incoming_leases(&mut self, out: &mut Vec<CoreAction>) {
+    pub(super) fn reclaim_all_incoming_leases(&mut self, out: &mut Vec<CoreAction>) {
         self.revoke_incoming_lease(ControlChannel::Pointer, RevokeReason::LocalActivity, out);
         self.revoke_incoming_lease(ControlChannel::Keyboard, RevokeReason::LocalActivity, out);
     }
 
-    pub(crate) fn return_pointer_to_local(&mut self, _out: &mut Vec<CoreAction>) {
+    pub(super) fn return_pointer_to_local(&mut self, _out: &mut Vec<CoreAction>) {
         self.routing.pointer_device = self.local_device;
         if let Some((screen, xy)) = primary_screen_center(self.workspace(), &self.local_device) {
             self.routing.pointer_screen = screen;
@@ -265,7 +270,7 @@ impl PeerGroupEngine {
         }
     }
 
-    pub(crate) fn return_focus_to_local(&mut self, out: &mut Vec<CoreAction>) {
+    pub(super) fn return_focus_to_local(&mut self, out: &mut Vec<CoreAction>) {
         let was_remote = self.routing.focused_device != self.local_device;
         self.routing.focused_device = self.local_device;
         if let Some((screen, _)) = primary_screen_center(self.workspace(), &self.local_device) {
@@ -276,7 +281,7 @@ impl PeerGroupEngine {
         }
     }
 
-    pub(crate) fn disconnect_peer_internal(
+    pub(super) fn disconnect_peer_internal(
         &mut self,
         peer: DeviceId,
         reason: PeerDisconnectReason,
@@ -288,7 +293,7 @@ impl PeerGroupEngine {
         out
     }
 
-    pub(crate) fn cleanup_peer_state(&mut self, peer: DeviceId, _now: Instant, out: &mut Vec<CoreAction>) {
+    pub(super) fn cleanup_peer_state(&mut self, peer: DeviceId, _now: Instant, out: &mut Vec<CoreAction>) {
         self.peers.remove(&peer.0);
         let _ = self.layout_sync.workspace_mut().set_online(&peer, false);
 
@@ -317,7 +322,7 @@ impl PeerGroupEngine {
         self.sync_grab_mask(out);
     }
 
-    pub(crate) fn ensure_valid_pointer_focus(&mut self, out: &mut Vec<CoreAction>) {
+    pub(super) fn ensure_valid_pointer_focus(&mut self, out: &mut Vec<CoreAction>) {
         let ptr_rect = self
             .workspace()
             .group(&self.routing.pointer_device)
@@ -343,7 +348,7 @@ impl PeerGroupEngine {
         self.sync_grab_mask(out);
     }
 
-    pub(crate) fn sync_grab_mask(&mut self, out: &mut Vec<CoreAction>) {
+    pub(super) fn sync_grab_mask(&mut self, out: &mut Vec<CoreAction>) {
         let desired = self.grab_mask();
         if desired != self.last_grab {
             self.last_grab = desired;
@@ -351,15 +356,15 @@ impl PeerGroupEngine {
         }
     }
 
-    pub(crate) fn broadcast_frame(&self, frame: Frame, exclude: Option<DeviceId>) -> Vec<CoreAction> {
+    pub(super) fn broadcast_message(&self, message: PeerMessage, exclude: Option<DeviceId>) -> Vec<CoreAction> {
         self.peers
             .values()
             .filter(|p| exclude != Some(p.device_id))
-            .map(|p| CoreAction::Send { to: p.device_id, frame: frame.clone() })
+            .map(|p| CoreAction::Send { to: p.device_id, message: message.clone() })
             .collect()
     }
 
-    pub(crate) fn alloc_serial(&mut self) -> u32 {
+    pub(super) fn alloc_serial(&mut self) -> u32 {
         self.next_serial = self.next_serial.wrapping_add(1);
         if self.next_serial == 0 {
             self.next_serial = 1;
@@ -367,9 +372,9 @@ impl PeerGroupEngine {
         self.next_serial
     }
 
-    pub(crate) fn make_input_frame(&mut self, to: DeviceId, event: InputEvent, now: Instant) -> CoreAction {
+    pub(super) fn make_input_message(&mut self, to: DeviceId, event: InputEvent, now: Instant) -> CoreAction {
         self.next_seq = self.next_seq.wrapping_add(1);
         let ts_us = now.saturating_duration_since(self.epoch).as_micros() as u64;
-        CoreAction::Send { to, frame: Frame::Input { seq: self.next_seq, ts_us, event } }
+        CoreAction::Send { to, message: PeerMessage::Input { seq: self.next_seq, ts_us, event } }
     }
 }

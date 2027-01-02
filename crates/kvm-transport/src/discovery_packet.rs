@@ -1,6 +1,6 @@
 //! 发现通道 UDP 报文编解码（魔数 + 协议版本 + 请求号 + 设备元数据）。
 
-use kvm_proto::{DeviceId, OsKind};
+use kvm_event::{DeviceId, OsKind};
 
 use crate::TransportError;
 
@@ -56,7 +56,11 @@ impl DiscoveryPacket {
         out.extend_from_slice(&self.request_id.to_be_bytes());
         out.extend_from_slice(&self.device_id.0);
         out.extend_from_slice(&self.tcp_port.to_be_bytes());
-        out.push(self.os_kind.to_wire());
+        out.push(match self.os_kind {
+            OsKind::Linux => 0,
+            OsKind::Windows => 1,
+            OsKind::Other => 2,
+        });
         out.extend_from_slice(&(name.len() as u16).to_be_bytes());
         out.extend_from_slice(name);
         Ok(out)

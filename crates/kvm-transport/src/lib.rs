@@ -67,7 +67,7 @@ pub use tls::TlsSetup;
 pub use transport_trait::{
     AcceptedTransport, PeerTransport, TransportBackend, TransportContext, TransportListener, TrustedSet,
 };
-pub use trust::{SharedTrustStore, TrustStore, TrustedPeer, unix_now_secs};
+pub use trust::{SharedTrustStore, TrustStore, TrustedPeer, atomic_write, unix_now_secs};
 
 use thiserror::Error;
 

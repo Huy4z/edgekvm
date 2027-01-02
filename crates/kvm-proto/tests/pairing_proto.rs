@@ -1,6 +1,7 @@
 //! 配对通道编解码测试与业务通道隔离性测试。
 
-use kvm_proto::{DeviceId, Frame, OsKind, PairingFrame, ProtoError, SlowFrame, WireMember, decode, pairing};
+use kvm_event::{DeviceId, OsKind};
+use kvm_proto::{Frame, PairingFrame, ProtoError, SlowFrame, WireMember, decode, pairing};
 
 fn device(seed: u8) -> DeviceId {
     DeviceId([seed; 32])

@@ -3,7 +3,9 @@
 //! 配对通道使用独立的应用层协议标识与独立的类型编号，因此配对消息无法被
 //! 快通道解码器解析，也不可能流入键鼠输入注入逻辑。
 
-use crate::types::{self, DeviceId, FieldError, OsKind, WireMember, parse};
+use kvm_event::{DeviceId, OsKind};
+
+use crate::types::{self, FieldError, WireMember, WireOsKind, parse};
 use crate::{MAX_FAST_FRAME_PAYLOAD, ProtoError};
 
 pub const PAIRING_HEADER_LEN: usize = 4;
@@ -42,7 +44,7 @@ impl PairingFrame {
                 if let Err(e) = types::put_string(out, display_name) {
                     return Err(rollback_err(out, start, t, e));
                 }
-                out.push(os_kind.to_wire());
+                out.push(WireOsKind::from(*os_kind).to_wire());
                 types::put_u16(out, *tcp_port);
                 t
             }
@@ -133,7 +135,7 @@ pub fn decode_payload(t: u8, p: &[u8]) -> Result<PairingFrame, ProtoError> {
             Ok(PairingFrame::PairingHello {
                 device_id: DeviceId(r.bytes32()?),
                 display_name: r.string()?,
-                os_kind: OsKind::from_wire(r.u8()?)?,
+                os_kind: WireOsKind::try_from(r.u8()?)?.into(),
                 tcp_port: r.u16()?,
             })
         }),
