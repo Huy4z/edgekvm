@@ -31,9 +31,9 @@ export class WorkspaceCanvas {
     this.resize();
   }
 
-  setModel(model) {
+  setModel(model, options = {}) {
     this.model = model || { devices: [], sharedEdges: [], routing: {} };
-    this.pendingPosition = null;
+    this.pendingPosition = options.pendingPosition || null;
     this.render();
   }
 
@@ -170,17 +170,18 @@ export class WorkspaceCanvas {
     }
     if (!Number.isFinite(minX)) return { x: targetX, y: targetY };
     const pad = 18;
-    const left = this.view.x + pad;
-    const top = this.view.y + pad;
-    const right = this.view.x + this.view.w - pad;
-    const bottom = this.view.y + this.view.h - pad;
-    const minOriginX = left - minX;
-    const maxOriginX = right - maxX;
-    const minOriginY = top - minY;
-    const maxOriginY = bottom - maxY;
+    // 视口边界取整到整数逻辑像素后再夹紧，避免小数坐标进入 i32 请求字段。
+    const left = Math.ceil(this.view.x + pad);
+    const top = Math.ceil(this.view.y + pad);
+    const right = Math.floor(this.view.x + this.view.w - pad);
+    const bottom = Math.floor(this.view.y + this.view.h - pad);
+    const minOriginX = Math.ceil(left - minX);
+    const maxOriginX = Math.floor(right - maxX);
+    const minOriginY = Math.ceil(top - minY);
+    const maxOriginY = Math.floor(bottom - maxY);
     return {
-      x: minOriginX <= maxOriginX ? clamp(targetX, minOriginX, maxOriginX) : targetX,
-      y: minOriginY <= maxOriginY ? clamp(targetY, minOriginY, maxOriginY) : targetY,
+      x: minOriginX <= maxOriginX ? clamp(Math.round(targetX), minOriginX, maxOriginX) : Math.round(targetX),
+      y: minOriginY <= maxOriginY ? clamp(Math.round(targetY), minOriginY, maxOriginY) : Math.round(targetY),
     };
   }
 
@@ -202,6 +203,8 @@ export class WorkspaceCanvas {
       startWorld: world,
       originX: device.x,
       originY: device.y,
+      rawX: device.x,
+      rawY: device.y,
       previewX: device.x,
       previewY: device.y,
       moved: false,
@@ -228,7 +231,11 @@ export class WorkspaceCanvas {
     for (const item of this.model.devices || []) {
       if (item.key !== movingDevice.key) others.push(item);
     }
+    // 原始目标（整数夹紧结果）单独保留，提交后台引擎时不会把已解析的预览坐标二次解析；
+    // 预览坐标仅用于拖动中的乐观渲染。
     const target = snapPreview({ ...movingDevice, x: clamped.x, y: clamped.y }, clamped.x, clamped.y, others);
+    this.drag.rawX = clamped.x;
+    this.drag.rawY = clamped.y;
     this.drag.previewX = target.x;
     this.drag.previewY = target.y;
     this.drag.moved = this.drag.previewX !== this.drag.originX || this.drag.previewY !== this.drag.originY;
@@ -248,7 +255,7 @@ export class WorkspaceCanvas {
     if (drag.moved) {
       this.pendingPosition = { key: drag.deviceKey, x: drag.previewX, y: drag.previewY };
       if (this.handlers.onDragEnd) {
-        this.handlers.onDragEnd(drag.deviceKey, drag.previewX, drag.previewY);
+        this.handlers.onDragEnd(drag.deviceKey, drag.rawX, drag.rawY, drag.previewX, drag.previewY);
       }
     }
     this.render();

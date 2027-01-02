@@ -542,6 +542,7 @@ version = "0.1.0"
 dependencies = [
  "kvm-event",
  "serde",
+ "serde_json",
  "thiserror",
 ]
 

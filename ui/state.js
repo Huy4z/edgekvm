@@ -38,6 +38,9 @@ export const state = {
   autoScanDone: false,
   canvas: null,
   actions: {},
+  // 等待后台引擎确认拖拽落点期间保留的乐观预览（{ requestId, key, x, y }），避免松手瞬间闪回原始目标；
+  // requestId 用于丢弃过期拖拽响应，防止旧响应清掉新预览或把排布回退到旧版本。
+  pendingDrag: null,
 };
 
 const DOM_IDS = [

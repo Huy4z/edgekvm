@@ -211,9 +211,12 @@ pub fn snap_and_resolve(
         }
     }
 
-    verticals.sort_by_key(|v| v.dx.abs());
-    horizontals.sort_by_key(|h| h.dy.abs());
-    corners.sort_by_key(|c| c.score);
+    // 排序键带确定性次序，避免等距候选受输入（设备插入）顺序影响：
+    // 竖直/水平轴候选按 |差值|、引导线坐标、边缘线位置、再按差值正负排序；
+    // 边候选与角候选再按分数、偏移量排序。
+    verticals.sort_by_key(|v| (v.dx.abs(), v.guide.pos, v.guide.a, v.guide.b, v.dx));
+    horizontals.sort_by_key(|h| (h.dy.abs(), h.guide.pos, h.guide.a, h.guide.b, h.dy));
+    corners.sort_by_key(|c| (c.score, c.dx, c.dy, c.guides[0].pos, c.guides[1].pos));
 
     let v_top = &verticals[..verticals.len().min(MAX_TOP_VERTICALS)];
     let h_top = &horizontals[..horizontals.len().min(MAX_TOP_HORIZONTALS)];
@@ -256,7 +259,13 @@ pub fn snap_and_resolve(
             score: c.score,
         });
     }
-    candidates.sort_by_key(|c| c.score);
+    candidates.sort_by_key(|c| {
+        let kind_order = match c.kind {
+            SnapKind::Edge => 0,
+            SnapKind::Corner => 1,
+        };
+        (c.score, kind_order, c.dx, c.dy)
+    });
 
     let mut chosen: Option<Candidate> = None;
     for cand in candidates {

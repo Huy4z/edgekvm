@@ -26,6 +26,7 @@ impl EmbeddedControlUi {
     pub const ACTIONS_JS: &'static str = include_str!("../../../ui/actions.js");
     pub const CANVAS_JS: &'static str = include_str!("../../../ui/canvas.js");
     pub const CANVAS_GEOM_JS: &'static str = include_str!("../../../ui/canvas_geom.js");
+    pub const GEOMETRY_JS: &'static str = include_str!("../../../ui/geometry.js");
     pub const API_JS: &'static str = include_str!("../../../ui/api.js");
 
     /// 构造一份完整的嵌入式控制界面资源。
@@ -41,6 +42,7 @@ impl EmbeddedControlUi {
             actions_js: Self::ACTIONS_JS.to_string(),
             canvas_js: Self::CANVAS_JS.to_string(),
             canvas_geom_js: Self::CANVAS_GEOM_JS.to_string(),
+            geometry_js: Self::GEOMETRY_JS.to_string(),
             api_js: Self::API_JS.to_string(),
         }
     }
@@ -59,6 +61,7 @@ pub struct ControlUiAssets {
     pub actions_js: String,
     pub canvas_js: String,
     pub canvas_geom_js: String,
+    pub geometry_js: String,
     pub api_js: String,
 }
 
@@ -82,6 +85,7 @@ impl ControlUiAssets {
             "/actions.js" => Some((JS_CONTENT_TYPE, &self.actions_js)),
             "/canvas.js" => Some((JS_CONTENT_TYPE, &self.canvas_js)),
             "/canvas_geom.js" => Some((JS_CONTENT_TYPE, &self.canvas_geom_js)),
+            "/geometry.js" => Some((JS_CONTENT_TYPE, &self.geometry_js)),
             "/api.js" => Some((JS_CONTENT_TYPE, &self.api_js)),
             _ => None,
         }
@@ -108,6 +112,7 @@ mod tests {
             "/actions.js",
             "/canvas.js",
             "/canvas_geom.js",
+            "/geometry.js",
             "/api.js",
         ] {
             assert_eq!(assets.asset_for_path(path).map(|(mime, _)| mime), Some(JS_CONTENT_TYPE), "{path}");
