@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use kvm_core::{CoreAction, FocusMode, GrabMask, HEARTBEAT_TIMEOUT, PeerGroupEngine, PeerMessage};
+use kvm_core::{CoreAction, FocusMode, GrabMask, PeerGroupEngine, PeerMessage};
 use kvm_event::keycode::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, KEY_A, KEY_BACKSPACE, KEY_LEFTALT, KEY_LEFTCTRL, KEY_Q};
 use kvm_event::{DeviceId, InputEvent, PressKind, ScrollAxis};
 use kvm_layout::{DisplayGroup, Screen, ScreenId, ScreenKind};
@@ -82,7 +82,7 @@ impl SimNode {
 
 /// 400-round deterministic randomized multi-peer stress test verifying the core anti-stuck-key
 /// invariant across 4 devices, random inputs, clicks, focus modes, shortcuts, preemptions,
-/// 1-hop handoffs, escape hotkeys, disconnects, heartbeat timeouts, backpressure, and switches.
+/// 1-hop handoffs, escape hotkeys, disconnects, local activity reclaim, backpressure, and switches.
 #[test]
 fn random_400_rounds_never_leave_stuck_keys_or_buttons() {
     let mut rng = Rng(0xC0DE_5AFE_1337_9901);
@@ -192,11 +192,8 @@ fn random_400_rounds_never_leave_stuck_keys_or_buttons() {
                     }
                 }
                 _ => {
-                    // Advance time by > HEARTBEAT_TIMEOUT occasionally or normal tick.
-                    if rng.range(5) == 0 {
-                        now += HEARTBEAT_TIMEOUT + Duration::from_millis(5);
-                    }
-                    nodes.get_mut(&actor).unwrap().engine.on_tick(now)
+                    // Local physical activity reclaims all incoming leases immediately.
+                    nodes.get_mut(&actor).unwrap().engine.on_local_activity()
                 }
             };
 

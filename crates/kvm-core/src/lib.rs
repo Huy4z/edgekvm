@@ -8,9 +8,6 @@
 pub mod actions;
 pub mod clipboard;
 pub mod engine;
-mod engine_control;
-mod engine_message;
-mod engine_sync;
 pub mod key_guard;
 pub mod layout_sync;
 pub mod membership;
@@ -33,8 +30,10 @@ pub use membership::{MembershipState, MembershipSyncOutcome};
 pub use message::{
     ClipboardRejectReason, ControlChannel, GroupMember, PEER_PROTOCOL_VERSION, PeerMessage, RevokeReason,
 };
-pub use peer_group::{HEARTBEAT_TIMEOUT, PING_INTERVAL, PeerConnectionState, TrustedPeerGroup};
-pub use routing::{DEFAULT_EDGE_BUFFER_THRESHOLD, EntryLanding, FocusMode, MotionStep, RoutingState};
+pub use peer_group::TrustedPeerGroup;
+pub use routing::{
+    DEFAULT_EDGE_BUFFER_THRESHOLD, EdgeBufferStep, EntryLanding, FocusMode, MotionStep, PointerStepInput, RoutingState,
+};
 pub use switches::LocalSwitches;
 
 #[cfg(test)]

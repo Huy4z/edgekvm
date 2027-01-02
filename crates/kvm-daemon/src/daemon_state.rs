@@ -259,7 +259,7 @@ pub(crate) fn build_daemon_snapshot(
     let connected_map: HashMap<DeviceId, SocketAddr> =
         pool.connected_peers().into_iter().map(|p| (p.device_id, p.peer_addr)).collect();
     let trust_addrs: HashMap<DeviceId, Vec<String>> = {
-        let store = crate::daemon_actions::lock_trust_read(trust);
+        let store = crate::daemon_runtime::lock_trust_read(trust);
         store.peers().map(|p| (p.device_id, p.last_addrs.iter().map(ToString::to_string).collect())).collect()
     };
 

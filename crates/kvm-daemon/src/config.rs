@@ -6,10 +6,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
@@ -17,7 +15,7 @@ use kvm_core::{DEFAULT_CLIPBOARD_MAX_BYTES, DEFAULT_EDGE_BUFFER_THRESHOLD, Focus
 use kvm_event::{DeviceId, OsKind};
 use kvm_layout::{DisplayGroup, GroupPlacement, LayoutConfig, Workspace, WorkspaceLayout};
 use kvm_proto::WireDisplayGroup;
-use kvm_transport::{Fingerprint, PairingConfig, PeerPoolConfig};
+use kvm_transport::{Fingerprint, PairingConfig, PeerPoolConfig, atomic_write};
 use serde::{Deserialize, Serialize};
 
 pub const DAEMON_STATE_FILE: &str = "daemon_state.json";
@@ -280,49 +278,10 @@ impl DaemonStateFile {
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or(DAEMON_STATE_FILE);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
-
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut tmp = options.open(&tmp_path)?;
-    tmp.write_all(bytes)?;
-    tmp.sync_all()?;
-    drop(tmp);
-
-    #[cfg(windows)]
-    {
-        if path.exists() {
-            let _ = fs::remove_file(path);
-        }
-    }
-    fs::rename(&tmp_path, path)?;
-    #[cfg(unix)]
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && let Ok(dir) = fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
     use kvm_layout::{Screen, ScreenId, ScreenKind};
 

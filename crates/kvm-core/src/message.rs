@@ -52,10 +52,6 @@ pub struct GroupMember {
 pub enum PeerMessage {
     /// 信任设备群内的身份与能力握手。
     PeerHello { version: u16, capabilities: u64, device_id: DeviceId, display_name: String },
-    /// 心跳探测。
-    Ping { nonce: u64 },
-    /// 心跳回包。
-    Pong { nonce: u64 },
     /// 规范化输入事件（`seq` 单调递增，`ts_us` 为发送端单调时钟微秒）。
     Input { seq: u32, ts_us: u64, event: InputEvent },
     /// 控制租约确认。

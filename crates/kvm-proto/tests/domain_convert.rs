@@ -61,8 +61,6 @@ fn every_peer_message_roundtrips_through_wire_frame_and_binary_codec() {
             device_id: dev(1),
             display_name: "ubuntu-laptop".to_string(),
         },
-        PeerMessage::Ping { nonce: 11 },
-        PeerMessage::Pong { nonce: 22 },
         PeerMessage::Input { seq: 1, ts_us: 2, event: InputEvent::MouseMotion { dx: -4, dy: 9 } },
         PeerMessage::Input {
             seq: 2,
@@ -140,8 +138,11 @@ fn every_peer_message_roundtrips_through_wire_frame_and_binary_codec() {
 }
 
 #[test]
-fn legacy_single_link_frames_are_rejected_at_domain_boundary() {
+fn legacy_and_transport_keepalive_frames_are_rejected_at_domain_boundary() {
     for legacy in [Frame::Hello { version: 1 }, Frame::Enter { serial: 1 }, Frame::Leave { serial: 1 }] {
         assert_eq!(PeerMessage::try_from(legacy), Err(WireConversionError::LegacyFrame));
+    }
+    for keepalive in [Frame::Ping { nonce: 11 }, Frame::Pong { nonce: 22 }] {
+        assert_eq!(PeerMessage::try_from(keepalive), Err(WireConversionError::TransportKeepaliveFrame));
     }
 }

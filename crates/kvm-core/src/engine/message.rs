@@ -6,16 +6,15 @@ use std::time::Instant;
 use kvm_event::{DeviceId, InputEvent};
 use kvm_layout::{EdgeSide, ScreenId};
 
+use super::{IncomingPointerCursor, PeerGroupEngine, PointerTarget};
 use crate::actions::{CoreAction, PeerDisconnectReason};
-use crate::engine::PeerGroupEngine;
 use crate::key_guard::channel_for_event;
 use crate::layout_sync::{DigestOutcome, LayoutSyncOutcome};
 use crate::message::{ControlChannel, PEER_PROTOCOL_VERSION, PeerMessage, RevokeReason};
-use crate::peer_group::IncomingPointerCursor;
-use crate::routing::{FocusMode, MotionStep, map_entry_to_screen, step_pointer_on_workspace};
+use crate::routing::{FocusMode, MotionStep, PointerStepInput, map_entry_to_screen, step_pointer_on_workspace};
 
 impl PeerGroupEngine {
-    /// 校验入站消息来源权限并刷新已连接对端的心跳时间。
+    /// 校验入站消息来源权限（撤销墓碑、待审批与已连接门禁）。
     fn admit_incoming_peer(&mut self, from: DeviceId, now: Instant) -> Result<(), Vec<CoreAction>> {
         if self.membership.is_revoked(&from) {
             return Err(self.disconnect_peer_internal(from, PeerDisconnectReason::Revoked, now));
@@ -26,13 +25,10 @@ impl PeerGroupEngine {
         if !self.is_peer_connected(&from) {
             return Err(Vec::new());
         }
-        if let Some(peer) = self.peers.get_mut(&from.0) {
-            peer.last_rx = now;
-        }
         Ok(())
     }
 
-    /// 收到无法映射为当前领域消息的远端帧（如旧版单连接帧）时，仍执行撤销/待审批断连门禁与心跳刷新。
+    /// 收到无法映射为当前领域消息的远端帧（如旧版单连接帧）时，仍执行撤销/待审批断连门禁。
     pub fn on_unsupported_message(&mut self, from: DeviceId, now: Instant) -> Vec<CoreAction> {
         match self.admit_incoming_peer(from, now) {
             Ok(()) => Vec::new(),
@@ -55,18 +51,6 @@ impl PeerGroupEngine {
                 if let Some(peer) = self.peers.get_mut(&from.0) {
                     peer.handshake_ready = true;
                     peer.capabilities = capabilities;
-                }
-            }
-            PeerMessage::Ping { nonce } => {
-                out.push(CoreAction::Send { to: from, message: PeerMessage::Pong { nonce } });
-            }
-            PeerMessage::Pong { nonce } => {
-                if let Some(peer) = self.peers.get_mut(&from.0)
-                    && let Some((n, sent_at)) = peer.ping_inflight
-                    && n == nonce
-                {
-                    peer.rtt = Some(now.saturating_duration_since(sent_at));
-                    peer.ping_inflight = None;
                 }
             }
             PeerMessage::PointerEnter { serial, target_screen, entry_edge, norm_pos_milli } => {
@@ -97,7 +81,9 @@ impl PeerGroupEngine {
                 self.on_control_revoked(from, channel, serial, reason, &mut out);
             }
             PeerMessage::Handoff { target_device, target_screen, entry_edge, norm_pos_milli } => {
-                self.on_handoff(from, target_device, target_screen, entry_edge, norm_pos_milli, now, &mut out);
+                let target =
+                    PointerTarget { device_id: target_device, screen_id: target_screen, entry_edge, norm_pos_milli };
+                self.on_handoff(from, target, now, &mut out);
             }
             PeerMessage::Input { event, .. } => self.on_incoming_input(from, event, &mut out),
             PeerMessage::Ack { .. } => {}
@@ -174,7 +160,8 @@ impl PeerGroupEngine {
             return Vec::new();
         }
         let mut out = Vec::new();
-        self.emit_handoff_to_controller(controller, target_device, target_screen, entry_edge, norm_pos_milli, &mut out);
+        let target = PointerTarget { device_id: target_device, screen_id: target_screen, entry_edge, norm_pos_milli };
+        self.emit_handoff_to_controller(controller, target, &mut out);
         out
     }
 
@@ -338,26 +325,20 @@ impl PeerGroupEngine {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn on_handoff(
-        &mut self,
-        from: DeviceId,
-        target_device: DeviceId,
-        target_screen: ScreenId,
-        entry_edge: EdgeSide,
-        norm_pos_milli: u16,
-        now: Instant,
-        out: &mut Vec<CoreAction>,
-    ) {
+    fn on_handoff(&mut self, from: DeviceId, target: PointerTarget, now: Instant, out: &mut Vec<CoreAction>) {
         if self.routing.pointer_device != from {
             return;
         }
         self.release_outbound_pointer(true, now, out);
 
-        if target_device == self.local_device {
-            if let Some(landing) =
-                map_entry_to_screen(self.workspace(), &self.local_device, &target_screen, entry_edge, norm_pos_milli)
-            {
+        if target.device_id == self.local_device {
+            if let Some(landing) = map_entry_to_screen(
+                self.workspace(),
+                &self.local_device,
+                &target.screen_id,
+                target.entry_edge,
+                target.norm_pos_milli,
+            ) {
                 self.routing.pointer_device = self.local_device;
                 self.routing.pointer_screen = landing.screen_id.clone();
                 self.routing.pointer_xy = landing.world_xy;
@@ -379,19 +360,18 @@ impl PeerGroupEngine {
             return;
         }
 
-        if self.switches.can_share_outbound() && self.is_peer_connected(&target_device) {
-            let world_xy =
-                map_entry_to_screen(self.workspace(), &target_device, &target_screen, entry_edge, norm_pos_milli)
-                    .map_or((0, 0), |l| l.world_xy);
-            self.switch_pointer_to(
-                target_device,
-                target_screen.clone(),
-                entry_edge,
-                norm_pos_milli,
-                world_xy,
-                now,
-                out,
-            );
+        if self.switches.can_share_outbound() && self.is_peer_connected(&target.device_id) {
+            let world_xy = map_entry_to_screen(
+                self.workspace(),
+                &target.device_id,
+                &target.screen_id,
+                target.entry_edge,
+                target.norm_pos_milli,
+            )
+            .map_or((0, 0), |l| l.world_xy);
+            let target_device = target.device_id;
+            let target_screen = target.screen_id.clone();
+            self.switch_pointer_to(target, world_xy, now, out);
             if self.routing.focus_mode == FocusMode::Follow {
                 self.request_focus_switch(target_device, target_screen, now, out);
             }
@@ -414,22 +394,15 @@ impl PeerGroupEngine {
         if let InputEvent::MouseMotion { dx, dy } = event
             && let Some(cursor) = self.incoming_pointer_cursor.clone()
         {
-            let mut dummy_edge = None;
-            let mut dummy_prog = 0;
-            let step = step_pointer_on_workspace(
-                self.workspace(),
-                &self.local_device,
-                &cursor.screen_id,
-                cursor.world_xy,
-                dx,
-                dy,
-                false,
-                self.inbound_keys.has_pressed(from, ControlChannel::Pointer),
-                false,
-                1,
-                &mut dummy_edge,
-                &mut dummy_prog,
-            );
+            let input = PointerStepInput {
+                device_id: &self.local_device,
+                screen_id: &cursor.screen_id,
+                from: cursor.world_xy,
+                delta: (dx, dy),
+                focus_locked: false,
+                held_button: self.inbound_keys.has_pressed(from, ControlChannel::Pointer),
+            };
+            let step = step_pointer_on_workspace(self.workspace(), input, None);
             match step {
                 MotionStep::Stay { screen_id, world_xy } => {
                     self.incoming_pointer_cursor = Some(IncomingPointerCursor { screen_id, world_xy });
@@ -441,14 +414,13 @@ impl PeerGroupEngine {
                         Some(IncomingPointerCursor { screen_id: cursor.screen_id, world_xy });
                 }
                 MotionStep::Crossed(crossing) => {
-                    self.emit_handoff_to_controller(
-                        from,
-                        crossing.to.device_id,
-                        crossing.to.screen_id,
-                        crossing.to.side,
-                        crossing.norm_pos_milli,
-                        out,
-                    );
+                    let target = PointerTarget {
+                        device_id: crossing.to.device_id,
+                        screen_id: crossing.to.screen_id,
+                        entry_edge: crossing.to.side,
+                        norm_pos_milli: crossing.norm_pos_milli,
+                    };
+                    self.emit_handoff_to_controller(from, target, out);
                 }
             }
         }

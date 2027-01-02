@@ -181,71 +181,104 @@ fn clamp_inset(value: f32, length: i32, inward: i32) -> i32 {
     (value.round() as i32).clamp(inward, length - inward)
 }
 
+/// 推进一次相对鼠标位移所需的几何与约束输入。
+#[derive(Debug, Clone, Copy)]
+pub struct PointerStepInput<'a> {
+    /// 当前鼠标所在设备。
+    pub device_id: &'a DeviceId,
+    /// 当前鼠标所在屏。
+    pub screen_id: &'a ScreenId,
+    /// 位移前的世界逻辑坐标。
+    pub from: (i32, i32),
+    /// 本次相对位移 `(dx, dy)`。
+    pub delta: (i16, i16),
+    /// 是否开启焦点锁定（开启时拦截在共享边内侧）。
+    pub focus_locked: bool,
+    /// 当前是否有按住的鼠标按钮（拖拽期间拦截跨屏）。
+    pub held_button: bool,
+}
+
+/// 边缘缓冲推入上下文：仅在启用边缘缓冲时传入，记录并更新当前共享边的累积推入距离。
+#[derive(Debug)]
+pub struct EdgeBufferStep<'a> {
+    /// 跨边所需的推入距离阈值（逻辑像素）。
+    pub threshold: i32,
+    /// 当前正在累积推入的共享边标识。
+    pub edge_id: &'a mut Option<String>,
+    /// 当前共享边上已累积的推入距离。
+    pub progress: &'a mut i32,
+}
+
+impl EdgeBufferStep<'_> {
+    fn clear(&mut self) {
+        *self.edge_id = None;
+        *self.progress = 0;
+    }
+}
+
 /// 在全局排布上推进一步相对鼠标移动，检测是否跨过共享边或切换本机内部屏幕。
-#[allow(clippy::too_many_arguments)]
 pub fn step_pointer_on_workspace(
     workspace: &Workspace,
-    device_id: &DeviceId,
-    screen_id: &ScreenId,
-    from: (i32, i32),
-    dx: i16,
-    dy: i16,
-    focus_locked: bool,
-    held_button: bool,
-    edge_buffer: bool,
-    edge_buffer_threshold: i32,
-    edge_buffer_edge_id: &mut Option<String>,
-    edge_buffer_progress: &mut i32,
+    input: PointerStepInput<'_>,
+    mut edge_buffer: Option<EdgeBufferStep<'_>>,
 ) -> MotionStep {
-    let to = (from.0.saturating_add(i32::from(dx)), from.1.saturating_add(i32::from(dy)));
-    let Some((cur_screen, src_rect)) = screen_world_rect(workspace, device_id, screen_id) else {
-        *edge_buffer_edge_id = None;
-        *edge_buffer_progress = 0;
-        return MotionStep::Stay { screen_id: screen_id.clone(), world_xy: to };
+    let to =
+        (input.from.0.saturating_add(i32::from(input.delta.0)), input.from.1.saturating_add(i32::from(input.delta.1)));
+    let Some((cur_screen, src_rect)) = screen_world_rect(workspace, input.device_id, input.screen_id) else {
+        if let Some(buf) = edge_buffer.as_mut() {
+            buf.clear();
+        }
+        return MotionStep::Stay { screen_id: input.screen_id.clone(), world_xy: to };
     };
 
     let edges = workspace.shared_edges();
-    if let Some(cand) = find_cross_candidate(&edges, device_id, &cur_screen, &src_rect, from, to) {
-        if held_button {
-            *edge_buffer_edge_id = None;
-            *edge_buffer_progress = 0;
+    if let Some(cand) = find_cross_candidate(&edges, input.device_id, &cur_screen, &src_rect, input.from, to) {
+        if input.held_button {
+            if let Some(buf) = edge_buffer.as_mut() {
+                buf.clear();
+            }
             return MotionStep::BlockedHeldButton { world_xy: cand.clamped_xy };
         }
-        if focus_locked {
-            *edge_buffer_edge_id = None;
-            *edge_buffer_progress = 0;
+        if input.focus_locked {
+            if let Some(buf) = edge_buffer.as_mut() {
+                buf.clear();
+            }
             return MotionStep::BlockedFocusLocked { world_xy: cand.clamped_xy };
         }
-        if edge_buffer {
-            let threshold = edge_buffer_threshold.max(1);
-            if edge_buffer_edge_id.as_deref() != Some(cand.edge.id.as_str()) {
-                *edge_buffer_edge_id = Some(cand.edge.id.clone());
-                *edge_buffer_progress = 0;
+        if let Some(buf) = edge_buffer.as_mut() {
+            let threshold = buf.threshold.max(1);
+            if buf.edge_id.as_deref() != Some(cand.edge.id.as_str()) {
+                *buf.edge_id = Some(cand.edge.id.clone());
+                *buf.progress = 0;
             }
-            *edge_buffer_progress = edge_buffer_progress.saturating_add(cand.past.max(0));
-            if *edge_buffer_progress < threshold {
+            *buf.progress = buf.progress.saturating_add(cand.past.max(0));
+            if *buf.progress < threshold {
                 return MotionStep::BlockedEdgeBuffer {
                     edge_id: cand.edge.id,
-                    progress: *edge_buffer_progress,
+                    progress: *buf.progress,
                     threshold,
                     world_xy: cand.clamped_xy,
                 };
             }
         }
-        if let Ok(crossing) =
-            workspace.map_crossing(&cand.edge, device_id, CrossingPoint::World { x: cand.cross_x, y: cand.cross_y })
-        {
-            *edge_buffer_edge_id = None;
-            *edge_buffer_progress = 0;
+        if let Ok(crossing) = workspace.map_crossing(
+            &cand.edge,
+            input.device_id,
+            CrossingPoint::World { x: cand.cross_x, y: cand.cross_y },
+        ) {
+            if let Some(buf) = edge_buffer.as_mut() {
+                buf.clear();
+            }
             return MotionStep::Crossed(crossing);
         }
     }
 
     // 未推向共享边时清空边缘缓冲，支持单台设备内部多屏自然滑过内接缝。
-    *edge_buffer_edge_id = None;
-    *edge_buffer_progress = 0;
+    if let Some(buf) = edge_buffer.as_mut() {
+        buf.clear();
+    }
 
-    if let Some((group, (ox, oy))) = workspace.group(device_id).zip(workspace.placement_xy(device_id))
+    if let Some((group, (ox, oy))) = workspace.group(input.device_id).zip(workspace.placement_xy(input.device_id))
         && let Some(landed) = find_internal_screen_at(group, ox, oy, to.0, to.1)
     {
         return MotionStep::Stay { screen_id: landed, world_xy: to };
@@ -349,4 +382,101 @@ fn check_horizontal(
     let clamped_x = cross_x.clamp(src_rect.x, src_rect.right());
     let clamped_y = edge.pos.clamp(src_rect.y, src_rect.bottom());
     Some(CrossCandidate { edge: edge.clone(), cross_x, cross_y: edge.pos, past, clamped_xy: (clamped_x, clamped_y) })
+}
+
+#[cfg(test)]
+mod tests {
+    use kvm_layout::{Screen, ScreenKind};
+
+    use super::*;
+
+    fn two_device_workspace() -> (Workspace, DeviceId, DeviceId) {
+        let dev_a = DeviceId([1; 32]);
+        let dev_b = DeviceId([2; 32]);
+        let mut ws = Workspace::new(1, dev_a);
+        let group_a = DisplayGroup::new(
+            dev_a,
+            ScreenId::from("a-main"),
+            vec![Screen {
+                id: ScreenId::from("a-main"),
+                x: 0,
+                y: 0,
+                w: 1000,
+                h: 800,
+                scale_milli: 1000,
+                kind: ScreenKind::Single,
+            }],
+        );
+        let group_b = DisplayGroup::new(
+            dev_b,
+            ScreenId::from("b-main"),
+            vec![Screen {
+                id: ScreenId::from("b-main"),
+                x: 0,
+                y: 0,
+                w: 1000,
+                h: 800,
+                scale_milli: 1000,
+                kind: ScreenKind::Single,
+            }],
+        );
+        ws.add_device(group_a, 0, 0).unwrap();
+        ws.add_device(group_b, 1000, 0).unwrap();
+        (ws, dev_a, dev_b)
+    }
+
+    #[test]
+    fn step_pointer_on_workspace_respects_locks_edge_buffer_and_crossing() {
+        let (ws, dev_a, dev_b) = two_device_workspace();
+        let screen_a = ScreenId::from("a-main");
+
+        // Focus lock blocks crossing at shared edge.
+        let locked = step_pointer_on_workspace(
+            &ws,
+            PointerStepInput {
+                device_id: &dev_a,
+                screen_id: &screen_a,
+                from: (995, 400),
+                delta: (20, 0),
+                focus_locked: true,
+                held_button: false,
+            },
+            None,
+        );
+        assert_eq!(locked, MotionStep::BlockedFocusLocked { world_xy: (1000, 400) });
+
+        // Edge buffer accumulates across pushes and crosses once threshold is met.
+        let mut edge_id = None;
+        let mut progress = 0;
+        let blocked = step_pointer_on_workspace(
+            &ws,
+            PointerStepInput {
+                device_id: &dev_a,
+                screen_id: &screen_a,
+                from: (995, 400),
+                delta: (11, 0),
+                focus_locked: false,
+                held_button: false,
+            },
+            Some(EdgeBufferStep { threshold: 14, edge_id: &mut edge_id, progress: &mut progress }),
+        );
+        assert!(matches!(blocked, MotionStep::BlockedEdgeBuffer { progress: 6, threshold: 14, .. }));
+        assert_eq!(progress, 6);
+
+        let crossed = step_pointer_on_workspace(
+            &ws,
+            PointerStepInput {
+                device_id: &dev_a,
+                screen_id: &screen_a,
+                from: (1000, 400),
+                delta: (8, 0),
+                focus_locked: false,
+                held_button: false,
+            },
+            Some(EdgeBufferStep { threshold: 14, edge_id: &mut edge_id, progress: &mut progress }),
+        );
+        assert!(matches!(crossed, MotionStep::Crossed(c) if c.to.device_id == dev_b));
+        assert_eq!(progress, 0);
+        assert!(edge_id.is_none());
+    }
 }
