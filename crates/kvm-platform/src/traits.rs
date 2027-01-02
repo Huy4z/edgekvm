@@ -6,8 +6,7 @@
 use std::future::Future;
 
 use kvm_event::InputEvent;
-use kvm_layout::{ContourSegment, DisplayGroup};
-use kvm_proto::{EdgeSide, ScreenId};
+use kvm_layout::{ContourSegment, DisplayGroup, EdgeSide, ScreenId};
 
 use crate::PlatformError;
 

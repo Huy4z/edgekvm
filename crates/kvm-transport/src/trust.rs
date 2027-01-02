@@ -11,7 +11,7 @@ use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kvm_proto::DeviceId;
+use kvm_event::DeviceId;
 use serde::{Deserialize, Serialize};
 
 use crate::{Fingerprint, TransportError};

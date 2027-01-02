@@ -6,13 +6,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
-use kvm_core::{CoreAction, PeerDisconnectReason, PeerGroupEngine};
-use kvm_layout::world_to_screen_local;
+use kvm_core::{ClipboardRejectReason, CoreAction, PeerDisconnectReason, PeerGroupEngine};
+use kvm_event::DeviceId;
+use kvm_layout::{ScreenId, world_to_screen_local};
 use kvm_platform::{
     DisplayGroupProvider, EdgeInputCapture, EdgePortalSegment, GrabMask as PlatformGrabMask, InputInjector,
     TextClipboard,
 };
-use kvm_proto::{ClipboardRejectReason, DeviceId, Frame, ScreenId};
+use kvm_proto::Frame;
 use kvm_transport::{
     DisconnectReason, LanDiscovery, PeerPool, SendError, SharedTrustStore, TrustedPeer, unix_now_secs,
 };
@@ -240,9 +241,9 @@ where
 
         for action in actions {
             match action {
-                CoreAction::Send { to, frame } => {
+                CoreAction::Send { to, message } => {
                     sent_peers.insert(to);
-                    if let Err(err) = self.pool.try_send(to, frame) {
+                    if let Err(err) = self.pool.try_send(to, Frame::from(message)) {
                         debug!(?to, ?err, "fast channel send failed");
                         if err == SendError::Full {
                             backpressure_peers.push(to);

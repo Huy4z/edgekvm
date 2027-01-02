@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kvm_event::InputEvent;
-use kvm_proto::ScreenId;
+use kvm_layout::ScreenId;
 
 use crate::{InputInjector, PlatformError};
 
@@ -71,7 +71,7 @@ mod tests {
     use super::*;
     use kvm_event::InputEvent;
     use kvm_event::keycode::{BTN_LEFT, KEY_A};
-    use kvm_proto::ScreenId;
+    use kvm_layout::ScreenId;
 
     #[test]
     fn inject_records_events_and_take_clears_history() {

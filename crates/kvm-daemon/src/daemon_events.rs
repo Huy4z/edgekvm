@@ -3,8 +3,11 @@
 use std::net::SocketAddr;
 use std::time::Instant;
 
+use kvm_core::PeerMessage;
+use kvm_event::DeviceId;
+use kvm_layout::{EdgeSide, ScreenId};
 use kvm_platform::{CaptureEvent, DisplayGroupProvider, EdgeInputCapture, InputInjector, TextClipboard};
-use kvm_proto::{DeviceId, EdgeSide, Frame, ScreenId};
+use kvm_proto::Frame;
 use kvm_transport::{DiscoveryReport, PeerEvent};
 use tokio::sync::mpsc;
 use tracing::debug;
@@ -136,11 +139,22 @@ where
     B: TextClipboard,
 {
     let now = Instant::now();
-    let is_membership = matches!(frame, Frame::MembershipSync { .. });
-    let is_layout = matches!(frame, Frame::DisplayGroupUpdate(_) | Frame::LayoutSnapshot { .. });
+    let message = match PeerMessage::try_from(frame) {
+        Ok(msg) => msg,
+        Err(err) => {
+            debug!(?from, %err, "ignoring non-peer-group wire frame after running peer admission gate");
+            let actions = rt.engine.on_unsupported_message(from, now);
+            if !actions.is_empty() {
+                rt.apply_actions(actions, now).await;
+            }
+            return;
+        }
+    };
+    let is_membership = matches!(message, PeerMessage::MembershipSync { .. });
+    let is_layout = matches!(message, PeerMessage::DisplayGroupUpdate(_) | PeerMessage::LayoutSnapshot(_));
     let had_group = rt.engine.workspace().group(&from).is_some();
 
-    let actions = rt.engine.on_frame(from, frame, now);
+    let actions = rt.engine.on_message(from, message, now);
     rt.apply_actions(actions, now).await;
 
     if is_membership {
@@ -315,5 +329,131 @@ pub(crate) fn handle_discovery_report<D, C, I, B>(rt: &mut DaemonRuntime<D, C, I
         if !rt.pool.is_connected(peer.device_id) || !primary_matches {
             rt.pool.upsert_trusted_peer(peer.device_id, addrs);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, RwLock};
+    use std::time::Duration;
+
+    use kvm_core::{HEARTBEAT_TIMEOUT, PeerGroupEngine};
+    use kvm_event::OsKind;
+    use kvm_layout::{DisplayGroup, Screen, ScreenKind};
+    use kvm_platform::{GrabMask as PlatformGrabMask, NullCapture, NullClipboard, NullDisplayGroup, NullInjector};
+    use kvm_transport::{
+        DiscoveryConfig, Identity, InMemoryDiscoveryHub, LocalPairingInfo, PairingConfig, PeerPool, PeerPoolConfig,
+        SharedTrustStore, TrustStore, TrustedPeer,
+    };
+    use tokio::sync::{broadcast, mpsc};
+
+    use super::*;
+    use crate::config::DaemonConfig;
+    use crate::daemon_actions::PlatformBundle;
+    use crate::daemon_clipboard::LocalClipboardCache;
+    use crate::daemon_pairing::PairingManager;
+
+    #[tokio::test]
+    async fn legacy_frame_still_enforces_revoked_gate_and_refreshes_liveness() {
+        let local_id_obj = Identity::generate().unwrap();
+        let local_id = local_id_obj.fingerprint.device_id();
+        let peer_id = DeviceId([0x42; 32]);
+        let dir = std::env::temp_dir().join(format!("edgekvm-legacy-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut store = TrustStore::open(dir.join("trusted_peers.json")).unwrap();
+        store
+            .upsert_trusted(TrustedPeer {
+                device_id: peer_id,
+                display_name: "Peer".to_string(),
+                last_addrs: Vec::new(),
+                paired_at_unix: 1,
+                revoked: false,
+            })
+            .unwrap();
+        let trust: SharedTrustStore = Arc::new(RwLock::new(store));
+
+        let pool =
+            Arc::new(PeerPool::bind(local_id_obj.clone(), "127.0.0.1:0", PeerPoolConfig::default()).await.unwrap());
+        let hub = InMemoryDiscoveryHub::new();
+        let disc_cfg =
+            DiscoveryConfig::new(local_id, "Local".to_string(), OsKind::Linux, pool.local_addr().port(), trust.clone());
+        let discovery = Arc::new(hub.register(disc_cfg, Vec::new()));
+
+        let t_connect = Instant::now() - (HEARTBEAT_TIMEOUT - Duration::from_millis(200));
+        let group = DisplayGroup::new(
+            local_id,
+            ScreenId::from("main"),
+            vec![Screen {
+                id: ScreenId::from("main"),
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+                scale_milli: 1000,
+                kind: ScreenKind::Single,
+            }],
+        );
+        let mut engine = PeerGroupEngine::new(local_id, "Local", group, t_connect);
+        let _ = engine.pair_device(peer_id, "Peer", Vec::new());
+        let _ = engine.on_peer_connected(peer_id, t_connect);
+
+        let (clipboard_tx, _clipboard_rx) = mpsc::unbounded_channel();
+        let (pairing_tx, _pairing_rx) = mpsc::unbounded_channel();
+        let (events_tx, _events_rx) = broadcast::channel(16);
+        let pairing = PairingManager::new(
+            Arc::new(local_id_obj),
+            LocalPairingInfo {
+                display_name: "Local".to_string(),
+                os_kind: OsKind::Linux,
+                tcp_port: pool.local_addr().port(),
+            },
+            PairingConfig::default(),
+            Arc::new(AtomicBool::new(true)),
+            trust.clone(),
+            pairing_tx,
+        );
+        let mut rt = DaemonRuntime {
+            config: DaemonConfig::new(&dir, "Local"),
+            local_id,
+            engine,
+            pool,
+            trust: trust.clone(),
+            discovery,
+            platform: PlatformBundle {
+                display: NullDisplayGroup,
+                capture: NullCapture,
+                injector: NullInjector,
+                clipboard: NullClipboard,
+            },
+            pairing,
+            clipboard_cache: LocalClipboardCache::default(),
+            clipboard_tx,
+            events_tx,
+            last_grab: PlatformGrabMask::NONE,
+            last_edge_portals: Vec::new(),
+            recent_layout_conflict: None,
+            last_discovery_reconnect: Instant::now(),
+            discovery_reconnect_inflight: false,
+        };
+
+        // Legacy frame from a connected trusted peer refreshes last_rx so it does not time out at t_connect + HEARTBEAT_TIMEOUT + 100ms.
+        handle_peer_frame(&mut rt, peer_id, Frame::Hello { version: 1 }).await;
+        let tick = rt.engine.on_tick(t_connect + HEARTBEAT_TIMEOUT + Duration::from_millis(100));
+        assert!(
+            !tick.iter().any(|a| matches!(a, kvm_core::CoreAction::DisconnectPeer { peer, .. } if *peer == peer_id)),
+            "legacy frame must refresh peer heartbeat liveness: {tick:?}"
+        );
+        assert!(rt.engine.is_peer_connected(&peer_id));
+
+        // If the peer is revoked in membership, a legacy frame still triggers Revoked disconnect and revokes in TrustStore.
+        let _ = rt.engine.membership_mut().remove_device(peer_id);
+        handle_peer_frame(&mut rt, peer_id, Frame::Enter { serial: 7 }).await;
+        assert!(!rt.engine.is_peer_connected(&peer_id), "revoked peer must be disconnected even on legacy frames");
+        assert!(!lock_trust_read(&trust).is_trusted(peer_id), "revoked peer must be revoked in TrustStore");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -8,11 +8,11 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use kvm_core::{LocalClipboardOutcome, PeerGroupEngine};
+use kvm_core::{GroupMember, LocalClipboardOutcome, PeerGroupEngine};
+use kvm_event::DeviceId;
 use kvm_platform::{
     DisplayGroupProvider, EdgeInputCapture, GrabMask as PlatformGrabMask, InputInjector, PlatformError, TextClipboard,
 };
-use kvm_proto::{DeviceId, WireMember};
 use kvm_transport::{
     DiscoveryConfig, Identity, LanDiscovery, LocalPairingInfo, PeerPool, SharedTrustStore, TrustStore, UdpDiscovery,
 };
@@ -199,7 +199,7 @@ fn apply_persisted_state(
     }
     let store = lock_trust_read(trust);
     for peer in store.peers() {
-        engine.membership_mut().seed_member(WireMember {
+        engine.membership_mut().seed_member(GroupMember {
             device_id: peer.device_id,
             display_name: peer.display_name.clone(),
             revoked: peer.revoked,

@@ -3,8 +3,9 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
+use kvm_event::DeviceId;
+use kvm_layout::ScreenId;
 use kvm_layout::{DisplayGroup, Screen};
-use kvm_proto::{DeviceId, ScreenId};
 use tokio::sync::mpsc;
 
 use crate::{DisplayGroupProvider, PlatformError};
@@ -93,8 +94,9 @@ impl DisplayGroupProvider for MockDisplayGroupProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kvm_event::DeviceId;
     use kvm_layout::Screen;
-    use kvm_proto::{DeviceId, ScreenId, ScreenKind};
+    use kvm_layout::{ScreenId, ScreenKind};
 
     fn screen(id: &str, x: i32, y: i32, w: i32, h: i32, kind: ScreenKind) -> Screen {
         Screen { id: ScreenId::from(id), x, y, w, h, scale_milli: 1000, kind }

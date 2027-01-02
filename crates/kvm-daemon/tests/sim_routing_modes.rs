@@ -303,11 +303,11 @@ fn windows_keyboard_hook_switches_focus_from_local_via_left_alt_digit_without_st
     use std::time::Instant;
 
     use kvm_core::PeerGroupEngine;
+    use kvm_event::DeviceId;
     use kvm_event::keycode::KEY_TAB;
-    use kvm_layout::DisplayGroup;
+    use kvm_layout::{DisplayGroup, ScreenId};
     use kvm_platform::CaptureEvent;
     use kvm_platform::windows::capture_logic::{HookDisposition, WindowsKeyboardHookLogic};
-    use kvm_proto::{DeviceId, ScreenId};
     use sim_harness::default_screen_1080p;
 
     const KEY_2: u16 = KEY_1 + 1;

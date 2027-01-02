@@ -9,10 +9,9 @@ use std::time::Duration;
 
 use kvm_core::FocusMode;
 use kvm_daemon::TRUST_STORE_FILE;
-use kvm_event::InputEvent;
 use kvm_event::keycode::{BTN_LEFT, KEY_A, KEY_LEFTCTRL, KEY_LEFTSHIFT};
+use kvm_event::{InputEvent, OsKind};
 use kvm_platform::GrabMask;
-use kvm_proto::OsKind;
 use kvm_transport::{DiscoveryConfig, DiscoveryInterface, InMemoryDiscoveryHub, TrustStore};
 use sim_harness::{SimNode, arrange_horizontal_line, pair_nodes, wait_group_converged, wait_until};
 

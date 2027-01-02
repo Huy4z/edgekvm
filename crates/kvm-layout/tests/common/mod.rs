@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
-use kvm_layout::{DisplayGroup, LayoutConfig, PlacedGroup, Screen, SharedEdge};
-use kvm_proto::{DeviceId, EdgeSide, ScreenId, ScreenKind};
+use kvm_event::DeviceId;
+use kvm_layout::{DisplayGroup, EdgeSide, LayoutConfig, PlacedGroup, Screen, ScreenId, ScreenKind, SharedEdge};
 
 pub fn dev(n: u8) -> DeviceId {
     DeviceId([n; 32])

@@ -3,16 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-use kvm_event::InputEvent;
 use kvm_event::keycode::{KEY_1, KEY_LEFTALT};
-use kvm_layout::{DisplayGroup, LayoutConfig, Workspace};
-use kvm_proto::{ControlChannel, DeviceId, EdgeSide, RevokeReason, ScreenId};
+use kvm_event::{DeviceId, InputEvent};
+use kvm_layout::{DisplayGroup, EdgeSide, LayoutConfig, ScreenId, Workspace};
 
 use crate::actions::{CoreAction, GrabMask};
 use crate::clipboard::ClipboardState;
 use crate::key_guard::{KeyGuard, LocalHeldState};
 use crate::layout_sync::LayoutSync;
 use crate::membership::MembershipState;
+use crate::message::{ControlChannel, RevokeReason};
 use crate::peer_group::{IncomingPointerCursor, PeerConnectionState, TrustedPeerGroup};
 use crate::routing::{FocusMode, MotionStep, RoutingState, primary_screen_center, step_pointer_on_workspace};
 use crate::switches::LocalSwitches;
@@ -306,7 +306,7 @@ impl PeerGroupEngine {
 
         for (peer, _ch, ev) in self.outbound_keys.release_all() {
             if self.is_peer_connected(&peer) {
-                out.push(self.make_input_frame(peer, ev, now));
+                out.push(self.make_input_message(peer, ev, now));
             }
         }
 
@@ -373,7 +373,7 @@ impl PeerGroupEngine {
             InputEvent::MouseMotion { dx, dy } => self.handle_local_mouse_motion(dx, dy, now, &mut out),
             InputEvent::MouseScroll { .. } => {
                 if self.routing.pointer_device != self.local_device {
-                    out.push(self.make_input_frame(self.routing.pointer_device, event, now));
+                    out.push(self.make_input_message(self.routing.pointer_device, event, now));
                 }
             }
             InputEvent::MouseButton { pressed, .. } => {
@@ -389,7 +389,7 @@ impl PeerGroupEngine {
                 if self.routing.pointer_device != self.local_device
                     && self.outbound_keys.track(self.routing.pointer_device, ControlChannel::Pointer, &event)
                 {
-                    out.push(self.make_input_frame(self.routing.pointer_device, event, now));
+                    out.push(self.make_input_message(self.routing.pointer_device, event, now));
                 }
             }
             InputEvent::Key { pressed, .. } => {
@@ -398,7 +398,7 @@ impl PeerGroupEngine {
                     if allow_send
                         && self.outbound_keys.track(self.routing.focused_device, ControlChannel::Keyboard, &event)
                     {
-                        out.push(self.make_input_frame(self.routing.focused_device, event, now));
+                        out.push(self.make_input_message(self.routing.focused_device, event, now));
                     }
                 }
                 if !pressed {
@@ -413,7 +413,7 @@ impl PeerGroupEngine {
 
     fn handle_local_mouse_motion(&mut self, dx: i16, dy: i16, now: Instant, out: &mut Vec<CoreAction>) {
         if self.routing.pointer_device != self.local_device {
-            out.push(self.make_input_frame(self.routing.pointer_device, InputEvent::MouseMotion { dx, dy }, now));
+            out.push(self.make_input_message(self.routing.pointer_device, InputEvent::MouseMotion { dx, dy }, now));
             return;
         }
 

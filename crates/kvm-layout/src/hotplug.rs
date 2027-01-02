@@ -1,6 +1,8 @@
 //! 屏幕拔插组合记忆、首次新组合推开/拉近与设备离线占位。
 
-use kvm_proto::{DeviceId, ScreenId};
+use kvm_event::DeviceId;
+
+use crate::types::ScreenId;
 
 use crate::display_group::{DisplayGroup, Rect, WorldScreen};
 use crate::edges::{PlacedGroup, SharedEdge, compute_shared_edges};

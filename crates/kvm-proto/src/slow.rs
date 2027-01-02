@@ -3,10 +3,12 @@
 //! 慢通道使用 6 字节大端帧头 `[类型 u8][标志 u8][负载长度 u32]`，因此单个
 //! `DataChunk` 可以承载 `MAX_SLOW_CHUNK_LEN` 字节正文，而不会挤占快通道队列。
 
+use kvm_core::ClipboardRejectReason;
+use kvm_event::DeviceId;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::types::{self, ClipboardRejectReason, DeviceId, parse};
+use crate::types::{self, WireClipboardRejectReason, parse};
 use crate::{DEFAULT_CLIPBOARD_MAX_BYTES, MAX_SLOW_CHUNK_LEN, ProtoError};
 
 pub const SLOW_HEADER_LEN: usize = 6;
@@ -56,7 +58,7 @@ impl SlowFrame {
             }
             SlowFrame::DataReject { rev, reason } => {
                 types::put_u64(out, *rev);
-                out.push(reason.to_wire());
+                out.push(WireClipboardRejectReason::from(*reason).to_wire());
                 ty::DATA_REJECT
             }
         };
@@ -144,7 +146,7 @@ pub fn decode_payload(t: u8, p: &[u8]) -> Result<SlowFrame, ProtoError> {
         }
         ty::DATA_END => parse(t, p, |r| Ok(SlowFrame::DataEnd { rev: r.u64()? })),
         ty::DATA_REJECT => parse(t, p, |r| {
-            Ok(SlowFrame::DataReject { rev: r.u64()?, reason: ClipboardRejectReason::from_wire(r.u8()?)? })
+            Ok(SlowFrame::DataReject { rev: r.u64()?, reason: WireClipboardRejectReason::try_from(r.u8()?)?.into() })
         }),
         other => Err(ProtoError::UnknownType(other)),
     }

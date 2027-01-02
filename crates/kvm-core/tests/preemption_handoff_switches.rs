@@ -4,13 +4,12 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use kvm_core::{
-    CoreAction, FocusMode, GrabMask, HEARTBEAT_TIMEOUT, LocalSwitches, PING_INTERVAL, PeerDisconnectReason,
-    PeerGroupEngine,
+    ControlChannel, CoreAction, FocusMode, GrabMask, HEARTBEAT_TIMEOUT, LocalSwitches, PING_INTERVAL,
+    PeerDisconnectReason, PeerGroupEngine, PeerMessage, RevokeReason,
 };
-use kvm_event::InputEvent;
 use kvm_event::keycode::{BTN_LEFT, BTN_RIGHT, KEY_A, KEY_LEFTCTRL};
-use kvm_layout::{DisplayGroup, Screen};
-use kvm_proto::{ControlChannel, DeviceId, Frame, RevokeReason, ScreenId, ScreenKind};
+use kvm_event::{DeviceId, InputEvent};
+use kvm_layout::{DisplayGroup, GroupPlacement, Screen, ScreenId, ScreenKind, WorkspaceLayout};
 
 fn dev(id: u8) -> DeviceId {
     DeviceId([id; 32])
@@ -53,17 +52,14 @@ impl PeerGroup3 {
                 }
             }
         }
-        let canonical = Frame::LayoutSnapshot {
+        let canonical = PeerMessage::LayoutSnapshot(WorkspaceLayout {
             rev: 2,
             author_id: dev(3),
-            groups: specs
-                .iter()
-                .map(|&(id, _, _, x)| kvm_proto::WireGroupPlacement { device_id: dev(id), x, y: 0 })
-                .collect(),
-        };
+            placements: specs.iter().map(|&(id, _, _, x)| GroupPlacement { device_id: dev(id), x, y: 0 }).collect(),
+        });
         for &(id, _, _, _) in &specs {
             let from = if id == 1 { dev(2) } else { dev(1) };
-            let _ = engines.get_mut(&id).unwrap().on_frame(from, canonical.clone(), now);
+            let _ = engines.get_mut(&id).unwrap().on_message(from, canonical.clone(), now);
         }
         Self { engines }
     }
@@ -75,10 +71,10 @@ impl PeerGroup3 {
             let batch = std::mem::take(&mut queue);
             for (sender, act) in batch {
                 all.push((sender, act.clone()));
-                if let CoreAction::Send { to, frame } = act {
+                if let CoreAction::Send { to, message } = act {
                     let to_id = to.0[0];
                     if let Some(target) = self.engines.get_mut(&to_id) {
-                        let next = target.on_frame(dev(sender), frame, now);
+                        let next = target.on_message(dev(sender), message, now);
                         queue.extend(next.into_iter().map(|a| (to_id, a)));
                     }
                 }
@@ -150,7 +146,7 @@ fn last_active_wins_preemption_releases_only_displaced_peers_channel_keys() {
                 act,
                 CoreAction::Send {
                     to,
-                    frame: Frame::ControlRevoked { channel: ControlChannel::Pointer, reason: RevokeReason::LocalActivity, .. }
+                    message: PeerMessage::ControlRevoked { channel: ControlChannel::Pointer, reason: RevokeReason::LocalActivity, .. }
                 } if *to == dev(2)
             )
     }));
@@ -160,7 +156,7 @@ fn last_active_wins_preemption_releases_only_displaced_peers_channel_keys() {
                 act,
                 CoreAction::Send {
                     to,
-                    frame: Frame::ControlRevoked { channel: ControlChannel::Keyboard, reason: RevokeReason::LocalActivity, .. }
+                    message: PeerMessage::ControlRevoked { channel: ControlChannel::Keyboard, reason: RevokeReason::LocalActivity, .. }
                 } if *to == dev(3)
             )
     }));
@@ -228,15 +224,17 @@ fn multi_hop_a_to_b_to_c_uses_one_hop_handoff_with_zero_relay() {
     // Verify B emitted Handoff { target_device: C } back to A!
     assert!(trace.iter().any(|(sender, act)| {
         *sender == 2
-            && matches!(act, CoreAction::Send { to, frame: Frame::Handoff { target_device, .. } }
+            && matches!(act, CoreAction::Send { to, message: PeerMessage::Handoff { target_device, .. } }
                 if *to == dev(1) && *target_device == dev(3))
     }));
     // Verify A sent PointerLeave to B and PointerEnter directly to C!
     assert!(trace.iter().any(|(sender, act)| {
-        *sender == 1 && matches!(act, CoreAction::Send { to, frame: Frame::PointerLeave { .. } } if *to == dev(2))
+        *sender == 1
+            && matches!(act, CoreAction::Send { to, message: PeerMessage::PointerLeave { .. } } if *to == dev(2))
     }));
     assert!(trace.iter().any(|(sender, act)| {
-        *sender == 1 && matches!(act, CoreAction::Send { to, frame: Frame::PointerEnter { .. } } if *to == dev(3))
+        *sender == 1
+            && matches!(act, CoreAction::Send { to, message: PeerMessage::PointerEnter { .. } } if *to == dev(3))
     }));
 
     // Final steady state: A directly controls C, B has no incoming lease!
@@ -263,7 +261,7 @@ fn local_switches_disable_incoming_and_pause_sharing_cleanly() {
                 act,
                 CoreAction::Send {
                     to,
-                    frame: Frame::ControlRevoked { channel: ControlChannel::Pointer, reason: RevokeReason::Disabled, .. }
+                    message: PeerMessage::ControlRevoked { channel: ControlChannel::Pointer, reason: RevokeReason::Disabled, .. }
                 } if *to == dev(1)
             )
     }));

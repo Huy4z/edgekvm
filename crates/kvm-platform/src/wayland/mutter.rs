@@ -5,8 +5,9 @@
 
 use std::fmt;
 
+use kvm_event::DeviceId;
 use kvm_layout::{DisplayGroup, Screen};
-use kvm_proto::{DeviceId, ScreenId, ScreenKind};
+use kvm_layout::{ScreenId, ScreenKind};
 
 /// Mutter 逻辑排布模式（`GetCurrentState` 的 `layout-mode` 属性）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

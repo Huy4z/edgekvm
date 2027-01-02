@@ -3,13 +3,14 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
-use kvm_core::{FocusMode, LayoutConflictNotice, LocalSwitches, PeerGroupEngine};
-use kvm_layout::{Axis, SharedEdge, Workspace};
-use kvm_platform::{CaptureCapabilities, EdgePortalSegment};
-use kvm_proto::{
-    ClipboardRejectReason, ControlChannel, DeviceId, EdgeSide, RevokeReason, ScreenId, WireDisplayGroup,
-    WireGroupPlacement, WireMember,
+use kvm_core::{
+    ClipboardRejectReason, ControlChannel, FocusMode, GroupMember, LayoutConflictNotice, LocalSwitches,
+    PeerGroupEngine, RevokeReason,
 };
+use kvm_event::DeviceId;
+use kvm_layout::{Axis, EdgeSide, ScreenId, SharedEdge, Workspace};
+use kvm_platform::{CaptureCapabilities, EdgePortalSegment};
+use kvm_proto::{WireDisplayGroup, WireGroupPlacement};
 use kvm_transport::{PairingRole, PeerPool, SharedTrustStore};
 use serde::{Deserialize, Serialize};
 
@@ -53,8 +54,8 @@ pub struct PendingApprovalSummary {
     pub last_addrs: Vec<String>,
 }
 
-impl From<&WireMember> for PendingApprovalSummary {
-    fn from(m: &WireMember) -> Self {
+impl From<&GroupMember> for PendingApprovalSummary {
+    fn from(m: &GroupMember) -> Self {
         Self {
             device_id: m.device_id,
             device_id_hex: device_id_to_hex(&m.device_id),
@@ -239,7 +240,7 @@ pub(crate) fn build_workspace_snapshot(ws: &Workspace) -> WorkspaceSnapshot {
     WorkspaceSnapshot {
         rev: ws.layout.rev,
         author_id: ws.layout.author_id,
-        placements: ws.layout.to_wire(),
+        placements: ws.layout.placements.iter().cloned().map(WireGroupPlacement::from).collect(),
         groups,
         shared_edges,
     }
@@ -362,8 +363,7 @@ mod tests {
     use std::sync::{Arc, Mutex, RwLock};
     use std::time::Instant;
 
-    use kvm_layout::{DisplayGroup, Screen};
-    use kvm_proto::ScreenKind;
+    use kvm_layout::{DisplayGroup, Screen, ScreenKind};
     use kvm_transport::{Identity, PeerPoolConfig, TrustStore, TrustedPeer};
 
     use super::*;

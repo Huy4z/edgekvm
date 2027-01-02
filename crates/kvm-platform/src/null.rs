@@ -2,9 +2,10 @@
 
 use std::future::pending;
 
+use kvm_event::DeviceId;
 use kvm_event::InputEvent;
 use kvm_layout::DisplayGroup;
-use kvm_proto::{DeviceId, ScreenId};
+use kvm_layout::ScreenId;
 
 use crate::{
     CaptureCapabilities, CaptureEvent, ClipboardChange, DisplayGroupProvider, EdgeInputCapture, EdgePortalSegment,
