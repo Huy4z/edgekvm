@@ -9,13 +9,11 @@ mod control_api;
 mod control_auth;
 mod control_routes;
 mod control_server;
-mod daemon_actions;
 mod daemon_clipboard;
 mod daemon_engine;
-mod daemon_events;
 mod daemon_handle;
 mod daemon_pairing;
-mod daemon_runtime_ops;
+mod daemon_runtime;
 mod daemon_state;
 mod daemon_trust;
 pub mod firewall;
@@ -28,9 +26,9 @@ pub use config::{
 };
 pub use control_auth::ControlError;
 pub use control_server::{ControlServer, format_control_url, report_control_server_ready};
-pub use daemon_actions::PlatformBundle;
 pub use daemon_engine::EdgeKvmDaemon;
 pub use daemon_handle::{DaemonHandle, MAX_CLIPBOARD_MAX_BYTES, MIN_CLIPBOARD_MAX_BYTES, RoutingPatch, SwitchesPatch};
+pub use daemon_runtime::PlatformBundle;
 pub use daemon_state::{
     CaptureCapabilitiesSnapshot, DaemonEvent, DaemonSnapshot, LayoutConflictSummary, PairingDirection,
     PairingSessionSummary, PeerStatusSnapshot, PendingApprovalSummary, RoutingSnapshot, SharedEdgeSnapshot,

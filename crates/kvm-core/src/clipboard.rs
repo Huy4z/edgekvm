@@ -6,9 +6,14 @@
 
 use std::collections::VecDeque;
 
-use kvm_proto::{ClipboardRejectReason, DEFAULT_CLIPBOARD_MAX_BYTES, DeviceId, Frame};
+use kvm_event::DeviceId;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
+
+use crate::message::{ClipboardRejectReason, PeerMessage};
+
+/// 默认文本剪贴板最大字节上限（4 MiB，见 ADR-0003）。
+pub const DEFAULT_CLIPBOARD_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// 默认记录的近期远端写入内容指纹条数。
 pub const DEFAULT_RECENT_FINGERPRINTS: usize = 16;
@@ -28,8 +33,8 @@ pub struct ClipboardOfferMeta {
 }
 
 impl ClipboardOfferMeta {
-    pub fn to_frame(self) -> Frame {
-        Frame::ClipboardOffer { rev: self.rev, owner: self.owner, byte_len: self.byte_len, sha256: self.sha256 }
+    pub fn to_message(self) -> PeerMessage {
+        PeerMessage::ClipboardOffer(self)
     }
 }
 
@@ -204,7 +209,7 @@ impl ClipboardState {
     }
 
     /// 焦点切入或粘贴前按需决定是否向来源设备发起 `ClipboardFetch`。
-    pub fn request_fetch_if_needed(&mut self, allow_sync: bool) -> Option<(DeviceId, Frame)> {
+    pub fn request_fetch_if_needed(&mut self, allow_sync: bool) -> Option<(DeviceId, PeerMessage)> {
         if !allow_sync || self.remote_fetch_pending || self.remote_applied {
             return None;
         }
@@ -220,7 +225,7 @@ impl ClipboardState {
             return None;
         }
         self.remote_fetch_pending = true;
-        Some((offer.owner, Frame::ClipboardFetch { rev: offer.rev, owner: offer.owner }))
+        Some((offer.owner, PeerMessage::ClipboardFetch { rev: offer.rev, owner: offer.owner }))
     }
 
     /// 慢通道拉取失败/取消时重置在途拉取标记，允许后续再次按需拉取。

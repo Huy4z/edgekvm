@@ -6,17 +6,16 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use kvm_core::{DEFAULT_EDGE_BUFFER_THRESHOLD, FocusMode, LocalSwitches};
-use kvm_layout::{DisplayGroup, LayoutConfig, Workspace, WorkspaceLayout};
-use kvm_proto::{DEFAULT_CLIPBOARD_MAX_BYTES, DeviceId, OsKind, WireDisplayGroup, WireGroupPlacement};
-use kvm_transport::{Fingerprint, PairingConfig, PeerPoolConfig};
+use kvm_core::{DEFAULT_CLIPBOARD_MAX_BYTES, DEFAULT_EDGE_BUFFER_THRESHOLD, FocusMode, LocalSwitches};
+use kvm_event::{DeviceId, OsKind};
+use kvm_layout::{DisplayGroup, GroupPlacement, LayoutConfig, Workspace, WorkspaceLayout};
+use kvm_proto::WireDisplayGroup;
+use kvm_transport::{Fingerprint, PairingConfig, PeerPoolConfig, atomic_write};
 use serde::{Deserialize, Serialize};
 
 pub const DAEMON_STATE_FILE: &str = "daemon_state.json";
@@ -204,18 +203,14 @@ impl SavedWorkspaceLayout {
 
         // 若保存的快照合法且版本更新，整体套用其版本号与摆位
         if let Ok(author_id) = device_id_from_hex(&self.author_id) {
-            let wire_placements: Vec<WireGroupPlacement> = self
+            let placements: Vec<GroupPlacement> = self
                 .placements
                 .iter()
                 .filter_map(|p| {
-                    device_id_from_hex(&p.device_id).ok().map(|device_id| WireGroupPlacement {
-                        device_id,
-                        x: p.x,
-                        y: p.y,
-                    })
+                    device_id_from_hex(&p.device_id).ok().map(|device_id| GroupPlacement { device_id, x: p.x, y: p.y })
                 })
                 .collect();
-            let candidate = WorkspaceLayout::from_wire(self.rev, author_id, wire_placements);
+            let candidate = WorkspaceLayout { rev: self.rev, author_id, placements };
             let _ = ws.apply_snapshot(&candidate);
         }
 
@@ -283,62 +278,13 @@ impl DaemonStateFile {
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    atomic_write_with_replace(path, bytes, |tmp, dst| fs::rename(tmp, dst))
-}
-
-fn atomic_write_with_replace<F>(path: &Path, bytes: &[u8], replace: F) -> std::io::Result<()>
-where
-    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
-{
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
-    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or(DAEMON_STATE_FILE);
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
-
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut tmp = options.open(&tmp_path)?;
-    if let Err(err) = tmp.write_all(bytes).and_then(|()| tmp.sync_all()) {
-        drop(tmp);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    drop(tmp);
-
-    // `fs::rename` 在两个平台都提供原子替换语义（Unix `rename(2)` 覆盖已存在目标；
-    // Windows 标准库使用 `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` 原子覆盖），
-    // 不再先删旧文件，避免崩溃/失败时丢失上一版或让读取方看到空文件；失败时保留旧文件并清理临时文件。
-    if let Err(err) = replace(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    #[cfg(unix)]
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && let Ok(dir) = fs::File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use super::*;
-    use kvm_layout::Screen;
-    use kvm_proto::{ScreenId, ScreenKind};
+    use kvm_layout::{Screen, ScreenId, ScreenKind};
+    use kvm_transport::atomic_write_with_replace;
 
     fn temp_dir(tag: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(0);

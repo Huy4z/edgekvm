@@ -2,8 +2,9 @@
 
 use std::time::{Duration, Instant};
 
+use kvm_event::DeviceId;
 use kvm_layout::{DisplayGroup, Rect, Screen};
-use kvm_proto::{DeviceId, EdgeSide, ScreenId, ScreenKind};
+use kvm_layout::{EdgeSide, ScreenId, ScreenKind};
 
 use crate::EdgePortalSegment;
 

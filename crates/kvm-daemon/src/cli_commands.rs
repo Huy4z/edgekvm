@@ -2,7 +2,7 @@
 
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use kvm_daemon::autostart::{
@@ -11,7 +11,11 @@ use kvm_daemon::autostart::{
 };
 use kvm_daemon::{ControlServer, DaemonConfig, EdgeKvmDaemon, PlatformBundle};
 use kvm_proto::Frame;
-use kvm_transport::{Identity, TcpListener, TlsSetup, connect};
+use kvm_transport::{
+    AcceptedTransport, Identity, PeerLink, PeerLinkConfig, TcpTlsBackend, TransportBackend, TransportContext,
+    TrustedSet,
+};
+use std::sync::Arc;
 use tokio::sync::watch;
 use tracing::info;
 
@@ -286,36 +290,75 @@ pub async fn cmd_bench(count: usize) -> Result<()> {
     }
     let server_id = Identity::generate()?;
     let client_id = Identity::generate()?;
-    let server_tls = TlsSetup::new(&server_id, &[client_id.fingerprint])?;
-    let client_tls = TlsSetup::new(&client_id, &[server_id.fingerprint])?;
+    let server_dev = server_id.fingerprint.device_id();
+    let client_dev = client_id.fingerprint.device_id();
+    let server_trusted = TrustedSet::from_device_ids([client_dev]);
+    let client_trusted = TrustedSet::from_device_ids([server_dev]);
 
-    let listener = TcpListener::bind("127.0.0.1:0", &server_tls).await?;
+    // 复用生产单端口 mTLS 后端：角色分流、ROLE_ACK 与握手并发上限与实际运行时一致。
+    let backend = TcpTlsBackend::new();
+    let listener = backend
+        .bind(
+            "127.0.0.1:0".parse()?,
+            TransportContext {
+                identity: Arc::new(server_id),
+                trusted: server_trusted,
+                handshake_timeout: Duration::from_secs(5),
+            },
+        )
+        .await?;
     let addr = listener.local_addr()?;
     let server_task = tokio::spawn(async move {
-        let mut conn = listener.accept().await?;
-        while let Some(frame) = conn.recv().await {
+        let accepted = listener.accept().await?;
+        let AcceptedTransport::Fast { peer_id, stream, .. } = accepted else {
+            bail!("bench listener unexpectedly accepted a non-fast role");
+        };
+        let mut link = PeerLink::spawn(
+            stream,
+            peer_id,
+            addr,
+            PeerLinkConfig { send_queue: 4096, recv_queue: 4096, ..Default::default() },
+        );
+        while let Some(frame) = link.recv().await {
             if let Frame::Ping { nonce } = frame {
-                let _ = conn.try_send(Frame::Pong { nonce });
+                let _ = link.try_send(Frame::Pong { nonce });
             }
         }
         Ok::<_, anyhow::Error>(())
     });
 
-    let mut client = connect(addr, &client_tls).await?;
+    let client_stream = backend
+        .dial_fast(
+            addr,
+            server_dev,
+            TransportContext {
+                identity: Arc::new(client_id),
+                trusted: client_trusted,
+                handshake_timeout: Duration::from_secs(5),
+            },
+        )
+        .await?;
+    let client_link = PeerLink::spawn(
+        client_stream,
+        server_dev,
+        addr,
+        PeerLinkConfig { send_queue: 4096, recv_queue: 4096, ..Default::default() },
+    );
+    let (tx, mut rx) = client_link.split();
     for n in 0..10u64 {
-        client.try_send(Frame::Ping { nonce: n }).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let _ = client.recv().await;
+        tx.try_send(Frame::Ping { nonce: n }).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        let _ = rx.recv().await;
     }
     let mut rtts_us = Vec::with_capacity(count);
     for n in 0..count as u64 {
         let t0 = Instant::now();
-        client.try_send(Frame::Ping { nonce: n }).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        match client.recv().await {
+        tx.try_send(Frame::Ping { nonce: n }).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        match rx.recv().await {
             Some(Frame::Pong { nonce }) if nonce == n => rtts_us.push(t0.elapsed().as_micros() as u64),
             other => bail!("unexpected bench response: {other:?}"),
         }
     }
-    drop(client);
+    drop(tx);
     let _ = server_task.await;
 
     rtts_us.sort_unstable();

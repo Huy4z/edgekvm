@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use kvm_proto::{ClipboardRejectReason, ClipboardText, DeviceId, SlowFrame};
+use kvm_core::ClipboardRejectReason;
+use kvm_event::DeviceId;
+use kvm_proto::{ClipboardText, SlowFrame};
 use kvm_transport::{PeerPool, SlowEvent, SlowLink};
 use tokio::sync::{Notify, mpsc};
 use tracing::{debug, warn};

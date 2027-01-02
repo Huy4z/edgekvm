@@ -1,11 +1,12 @@
-//! 持久化信任名单：以证书指纹 `DeviceId` 为主键，局域网地址只作可刷新缓存。
+//! 持久化信任名单：以 **设备** 的证书 SHA-256 指纹（`DeviceId`）为主键，局域网地址只作可刷新缓存。
 //!
-//! 写入采用「同目录临时文件 → `sync_all` → 原子 `rename`」；被移除的设备保留
-//! `revoked` 墓碑，只有重新完成 6 位**配对码**握手才能清除墓碑。
-//!
-//! 并发与热路径：`TrustStore` 自身默认同步写盘（供 CLI/测试使用）；后台引擎通过
-//! [`TrustStore::open_with_writer`] 注入 [`AsyncTrustWriter`] 后，状态机变更立即在内存中生效并
-//! 生成快照，真正的磁盘 IO 交给专用写盘线程串行完成，事件循环只做一次入队。
+//! - 持久化写入采用「同目录临时文件 → `sync_all` → 原子 `rename`」；
+//! - 被移除的 **设备** 保留 `revoked` 墓碑记录，只有重新完成 6 位**配对码**握手才能清除墓碑
+//!   （或在收到已鉴权群内可信设备同步的重新配对记录且经本机审批通过后触发）；
+//! - 并发与热路径：`TrustStore` 自身默认同步写盘（供 CLI/测试使用）；后台引擎通过
+//!   [`TrustStore::open_with_writer`] 注入 [`AsyncTrustWriter`] 后，状态机变更立即在内存中生效并
+//!   生成快照，真正的磁盘 IO 交给专用写盘线程串行完成，事件循环只做一次入队；
+//! - 信任名单的 `RwLock` 若中毒绝不静默吞错或按“不信任/信任”敷衍返回，一律恢复内部状态并记录 `warn!` 告警。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -19,14 +20,37 @@ use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kvm_proto::DeviceId;
+use kvm_event::DeviceId;
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::{Fingerprint, TransportError};
 
 pub type SharedTrustStore = Arc<RwLock<TrustStore>>;
 
-/// 一条可信设备记录。
+/// 读取共享信任名单；若锁已中毒（持锁线程 panic），记录告警并恢复内部状态继续读取。
+pub fn read_trust_store(trust: &SharedTrustStore) -> std::sync::RwLockReadGuard<'_, TrustStore> {
+    match trust.read() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            warn!("trust store read lock poisoned; recovering inner state");
+            poisoned.into_inner()
+        }
+    }
+}
+
+/// 写入共享信任名单；若锁已中毒，记录告警并恢复内部状态继续写入，绝不静默跳过撤销/安全状态变更。
+pub fn write_trust_store(trust: &SharedTrustStore) -> std::sync::RwLockWriteGuard<'_, TrustStore> {
+    match trust.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            warn!("trust store write lock poisoned; recovering inner state");
+            poisoned.into_inner()
+        }
+    }
+}
+
+/// 一条可信 **设备** 记录。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedPeer {
     pub device_id: DeviceId,
@@ -158,7 +182,8 @@ impl TrustStore {
         self.peers.get(&device_id).map(|p| !p.revoked).unwrap_or(false)
     }
 
-    /// 只在完成新的 6 位配对握手后调用，清除被移除设备的墓碑。
+    /// 清除被移除 **设备** 的墓碑。只允许在以下两种情形之一调用（ADR-0001）：
+    /// 完成真实的 6 位**配对码**握手，或收到已鉴权群内可信设备同步的重新配对记录且经本机准入策略/人工审批通过。
     pub fn clear_revocation_on_re_pair(&mut self, device_id: DeviceId) -> Result<(), TransportError> {
         if let Some(peer) = self.peers.get_mut(&device_id)
             && peer.revoked
@@ -170,7 +195,7 @@ impl TrustStore {
         Ok(())
     }
 
-    /// 仅在严格 mTLS 已验证对端 32 字节指纹后刷新地址缓存。
+    /// 仅在严格 mTLS 已验证对端完整 32 字节证书指纹后刷新地址缓存。
     pub fn update_addrs_verified(
         &mut self,
         device_id: DeviceId,
@@ -303,16 +328,24 @@ fn dedup_addrs(addrs: Vec<std::net::SocketAddr>) -> Vec<std::net::SocketAddr> {
     out
 }
 
-/// 用同目录临时文件原子替换目标文件；失败时保留旧文件（调用方清理临时文件）。
-///
-/// 两个平台都直接依赖标准库 `fs::rename` 的原子替换语义：Unix 为 `rename(2)`（原子覆盖已存在目标），
-/// Windows 上标准库实现调用 `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`（同样原子覆盖已存在目标）。
-/// 因此不会再出现「先删旧文件再改名」造成的空窗或被中断后丢失旧状态。
 fn replace_file(tmp_path: &Path, path: &Path) -> std::io::Result<()> {
     fs::rename(tmp_path, path)
 }
 
-pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// 以「同目录临时文件 → `sync_all` → 原子 `rename`」方式落盘文件，避免断电或崩溃留下半截数据；
+/// 失败时保留旧文件并清理临时文件。
+///
+/// 两个平台都直接依赖标准库 `fs::rename` 的原子替换语义：Unix 为 `rename(2)`（原子覆盖已存在目标），
+/// Windows 上标准库实现调用 `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`（同样原子覆盖已存在目标）。
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_write_with_replace(path, bytes, replace_file)
+}
+
+/// 可注入替换步骤的原子写入实现（供测试模拟替换失败并验证旧文件完好、无 `.tmp` 残留）。
+pub fn atomic_write_with_replace<F>(path: &Path, bytes: &[u8], replace: F) -> std::io::Result<()>
+where
+    F: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     if let Some(parent) = path.parent()
@@ -320,7 +353,7 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     {
         fs::create_dir_all(parent)?;
     }
-    let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("trusted_peers.json");
+    let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("state.json");
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
 
@@ -339,7 +372,7 @@ pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     drop(tmp);
 
-    if let Err(err) = replace_file(&tmp_path, path) {
+    if let Err(err) = replace(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }

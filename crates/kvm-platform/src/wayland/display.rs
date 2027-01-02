@@ -6,8 +6,8 @@ use std::time::Duration;
 use std::sync::{Arc, RwLock};
 
 use futures_util::StreamExt;
+use kvm_event::DeviceId;
 use kvm_layout::DisplayGroup;
-use kvm_proto::DeviceId;
 use zbus::{Connection, MatchRule, MessageStream, OwnedVariant};
 
 use super::mutter::{
@@ -173,7 +173,7 @@ pub async fn query_group(conn: &Connection, device_id: DeviceId, rev: u64) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kvm_proto::{ScreenId, ScreenKind};
+    use kvm_layout::{ScreenId, ScreenKind};
 
     fn props(items: &[(&str, OwnedVariant)]) -> HashMap<String, OwnedVariant> {
         items.iter().map(|(k, v)| ((*k).into(), v.clone())).collect()

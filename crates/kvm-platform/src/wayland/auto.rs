@@ -3,9 +3,10 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use kvm_event::DeviceId;
 use kvm_event::InputEvent;
 use kvm_layout::DisplayGroup;
-use kvm_proto::{DeviceId, ScreenId};
+use kvm_layout::ScreenId;
 use tracing::{info, warn};
 
 use super::capture::WaylandEdgeCapture;

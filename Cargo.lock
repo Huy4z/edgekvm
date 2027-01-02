@@ -503,7 +503,6 @@ version = "0.1.0"
 dependencies = [
  "kvm-event",
  "kvm-layout",
- "kvm-proto",
  "serde",
  "sha2",
  "thiserror",
@@ -534,12 +533,17 @@ dependencies = [
 [[package]]
 name = "kvm-event"
 version = "0.1.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "kvm-layout"
 version = "0.1.0"
 dependencies = [
- "kvm-proto",
+ "kvm-event",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 
@@ -551,7 +555,6 @@ dependencies = [
  "futures-util",
  "kvm-event",
  "kvm-layout",
- "kvm-proto",
  "reis",
  "serde",
  "sha2",
@@ -566,7 +569,9 @@ dependencies = [
 name = "kvm-proto"
 version = "0.1.0"
 dependencies = [
+ "kvm-core",
  "kvm-event",
+ "kvm-layout",
  "serde",
  "serde_json",
  "sha2",
@@ -578,6 +583,7 @@ name = "kvm-transport"
 version = "0.1.0"
 dependencies = [
  "if-addrs",
+ "kvm-core",
  "kvm-event",
  "kvm-proto",
  "kvm-transport",
@@ -590,6 +596,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -28,11 +28,18 @@ pub(crate) fn local_rects(group: &DisplayGroup) -> Vec<Rect> {
     group.world_screens(0, 0).iter().map(|s| s.rect()).collect()
 }
 
+/// 障碍矩形按几何键（x、y、w、h）与设备/屏幕标识确定性排序，
+/// 使等距候选与重叠推开结果不随设备插入顺序漂移。
+fn sorted_rects(out: &mut [Rect]) {
+    out.sort_by_key(|r| (r.x, r.y, r.w, r.h));
+}
+
 pub(crate) fn obstacle_rects(others: &[PlacedGroup<'_>]) -> Vec<Rect> {
     let mut out = Vec::new();
     for placed in others {
         out.extend(placed.group.world_screens(placed.x, placed.y).iter().map(|s| s.rect()));
     }
+    sorted_rects(&mut out);
     out
 }
 
@@ -44,6 +51,7 @@ pub(crate) fn online_obstacle_rects(others: &[PlacedGroup<'_>]) -> Vec<Rect> {
         }
         out.extend(placed.group.world_screens(placed.x, placed.y).iter().map(|s| s.rect()));
     }
+    sorted_rects(&mut out);
     out
 }
 

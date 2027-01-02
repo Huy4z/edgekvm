@@ -14,22 +14,24 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 mod codec;
+pub mod convert;
 pub mod fast;
 mod fast_decode;
 pub mod pairing;
 pub mod slow;
 pub mod types;
 
+pub use convert::WireConversionError;
 pub use fast::{Frame, decode, decode_header, decode_payload};
+pub use kvm_core::DEFAULT_CLIPBOARD_MAX_BYTES;
 pub use pairing::PairingFrame;
 pub use slow::{ClipboardStreamAssembler, ClipboardStreamError, ClipboardText, SlowFrame};
-pub use types::*;
+pub use types::{WireDisplayGroup, WireGroupPlacement, WireMember, WireScreen};
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = kvm_core::PEER_PROTOCOL_VERSION;
 pub const HEADER_LEN: usize = 4;
 pub const ALPN_BUSINESS: &[u8] = b"edgekvm/1";
 pub const ALPN_PAIRING: &[u8] = b"edgekvm-pair/1";
-pub const DEFAULT_CLIPBOARD_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_FAST_FRAME_PAYLOAD: usize = 65_535;
 pub const MAX_SLOW_CHUNK_LEN: usize = 65_535;
 

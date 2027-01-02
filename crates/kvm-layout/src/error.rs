@@ -1,6 +1,6 @@
 //! 排布合法性错误。
 
-use kvm_proto::DeviceId;
+use kvm_event::DeviceId;
 use thiserror::Error;
 
 /// 全局排布或本机屏组操作被拒绝的原因。

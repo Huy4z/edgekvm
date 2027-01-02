@@ -1,7 +1,6 @@
-use kvm_core::{KeyGuard, LocalHeldState, LocalSwitches};
-use kvm_event::InputEvent;
+use kvm_core::{ControlChannel, KeyGuard, LocalHeldState, LocalSwitches};
 use kvm_event::keycode::{BTN_LEFT, BTN_RIGHT, KEY_A, KEY_BACKSPACE, KEY_LEFTALT, KEY_LEFTCTRL};
-use kvm_proto::{ControlChannel, DeviceId};
+use kvm_event::{DeviceId, InputEvent};
 
 fn dev(id: u8) -> DeviceId {
     DeviceId([id; 32])

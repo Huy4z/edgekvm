@@ -2,14 +2,14 @@
 
 use std::time::Instant;
 
+use kvm_event::DeviceId;
 use kvm_layout::{DisplayGroup, HotplugResult, LayoutError, SnapResult};
-use kvm_proto::{DeviceId, Frame, PROTOCOL_VERSION, WireMember};
 
+use super::{PeerConnectionState, PeerGroupEngine};
 use crate::actions::{CoreAction, PeerDisconnectReason};
 use crate::clipboard::{ClipboardError, LocalClipboardOutcome};
-use crate::engine::PeerGroupEngine;
 use crate::membership::MembershipSyncOutcome;
-use crate::peer_group::{HEARTBEAT_TIMEOUT, PING_INTERVAL, PeerConnectionState};
+use crate::message::{GroupMember, PEER_PROTOCOL_VERSION, PeerMessage};
 
 impl PeerGroupEngine {
     /// 在工作区中添加一台设备的本机屏组（初始化或测试摆放）。
@@ -25,13 +25,13 @@ impl PeerGroupEngine {
         last_addrs: Vec<String>,
     ) -> Vec<CoreAction> {
         let sync = self.membership.pair_device(device_id, display_name, last_addrs);
-        self.broadcast_frame(sync, None)
+        self.broadcast_message(sync, None)
     }
 
     /// 同意待审批的群内新引入设备，并广播最新成员列表。
     pub fn approve_pending_peer(&mut self, device_id: DeviceId) -> Vec<CoreAction> {
         match self.membership.approve_pending(device_id) {
-            Some(sync) => self.broadcast_frame(sync, None),
+            Some(sync) => self.broadcast_message(sync, None),
             None => Vec::new(),
         }
     }
@@ -46,7 +46,7 @@ impl PeerGroupEngine {
         let Some(sync) = self.membership.remove_device(device_id) else {
             return Vec::new();
         };
-        let mut out = self.broadcast_frame(sync, None);
+        let mut out = self.broadcast_message(sync, None);
         if device_id != self.local_device && self.is_peer_connected(&device_id) {
             out.extend(self.disconnect_peer_internal(device_id, PeerDisconnectReason::Revoked, now));
         }
@@ -56,7 +56,7 @@ impl PeerGroupEngine {
     /// 本机主动退出信任设备群：向所有在线成员广播本机撤销墓碑，随后释放并断开全部连接。
     pub fn self_leave(&mut self, now: Instant) -> Vec<CoreAction> {
         let sync = self.membership.self_leave();
-        let mut out = self.broadcast_frame(sync, None);
+        let mut out = self.broadcast_message(sync, None);
         let all_peers = self.connected_peers();
         for peer in all_peers {
             out.extend(self.disconnect_peer_internal(peer, PeerDisconnectReason::SelfLeft, now));
@@ -72,7 +72,7 @@ impl PeerGroupEngine {
         target_y: i32,
     ) -> Result<(SnapResult, Vec<CoreAction>), LayoutError> {
         let (res, snap) = self.layout_sync.drag_device(device_id, target_x, target_y)?;
-        let actions = self.broadcast_frame(snap, None);
+        let actions = self.broadcast_message(snap, None);
         Ok((res, actions))
     }
 
@@ -81,8 +81,8 @@ impl PeerGroupEngine {
         &mut self,
         new_group: DisplayGroup,
     ) -> Result<(HotplugResult, Vec<CoreAction>), LayoutError> {
-        let (res, frame) = self.layout_sync.update_local_display_group(new_group)?;
-        let mut actions = self.broadcast_frame(frame, None);
+        let (res, message) = self.layout_sync.update_local_display_group(new_group)?;
+        let mut actions = self.broadcast_message(message, None);
         self.ensure_valid_pointer_focus(&mut actions);
         Ok((res, actions))
     }
@@ -95,7 +95,7 @@ impl PeerGroupEngine {
     ) -> (LocalClipboardOutcome, Vec<CoreAction>) {
         let outcome = self.clipboard.on_local_text_changed(text, self_write_marker, self.switches.can_sync_clipboard());
         let actions = match outcome {
-            LocalClipboardOutcome::EmitOffer(meta) => self.broadcast_frame(meta.to_frame(), None),
+            LocalClipboardOutcome::EmitOffer(meta) => self.broadcast_message(meta.to_message(), None),
             _ => Vec::new(),
         };
         (outcome, actions)
@@ -129,7 +129,7 @@ impl PeerGroupEngine {
     /// 粘贴前或焦点切回本机时按需拉取远端剪贴板正文。
     pub fn request_clipboard_fetch(&mut self) -> Vec<CoreAction> {
         match self.clipboard.request_fetch_if_needed(self.switches.can_sync_clipboard()) {
-            Some((to, frame)) if self.is_peer_connected(&to) => vec![CoreAction::Send { to, frame }],
+            Some((to, message)) if self.is_peer_connected(&to) => vec![CoreAction::Send { to, message }],
             Some(_) => {
                 self.clipboard.clear_pending_fetch();
                 Vec::new()
@@ -139,7 +139,7 @@ impl PeerGroupEngine {
     }
 
     /// 新远端设备完成 mTLS 建连。
-    pub fn on_peer_connected(&mut self, peer: DeviceId, now: Instant) -> Vec<CoreAction> {
+    pub fn on_peer_connected(&mut self, peer: DeviceId, _now: Instant) -> Vec<CoreAction> {
         if peer == self.local_device {
             return Vec::new();
         }
@@ -153,32 +153,32 @@ impl PeerGroupEngine {
             return vec![CoreAction::DisconnectPeer { peer, reason: PeerDisconnectReason::Untrusted }];
         }
 
-        self.peers.insert(peer.0, PeerConnectionState::new(peer, now));
+        self.peers.insert(peer.0, PeerConnectionState::new(peer));
         let _ = self.layout_sync.workspace_mut().set_online(&peer, true);
 
         let mut out = vec![CoreAction::Send {
             to: peer,
-            frame: Frame::PeerHello {
-                version: PROTOCOL_VERSION,
+            message: PeerMessage::PeerHello {
+                version: PEER_PROTOCOL_VERSION,
                 capabilities: 0,
                 device_id: self.local_device,
                 display_name: self.display_name.clone(),
             },
         }];
-        for dg in self.layout_sync.known_display_group_frames(Some(peer)) {
-            out.push(CoreAction::Send { to: peer, frame: dg });
+        for dg in self.layout_sync.known_display_group_messages(Some(peer)) {
+            out.push(CoreAction::Send { to: peer, message: dg });
         }
-        out.push(CoreAction::Send { to: peer, frame: self.layout_sync.digest_frame() });
-        out.push(CoreAction::Send { to: peer, frame: self.membership.sync_frame() });
+        out.push(CoreAction::Send { to: peer, message: self.layout_sync.digest_message() });
+        out.push(CoreAction::Send { to: peer, message: self.membership.sync_message() });
         if self.switches.can_sync_clipboard()
             && let Some(offer) = self.clipboard.latest_local().copied()
         {
-            out.push(CoreAction::Send { to: peer, frame: offer.to_frame() });
+            out.push(CoreAction::Send { to: peer, message: offer.to_message() });
         }
         out
     }
 
-    /// 某台远端设备断开连接：只清理该设备的入站/出站键位与租约，绝不影响其余设备。
+    /// 某台远端设备断开连接（含传输层心跳超时与对端关闭）：只清理该设备的入站/出站键位与租约，绝不影响其余设备。
     pub fn on_peer_disconnected(&mut self, peer: DeviceId, now: Instant) -> Vec<CoreAction> {
         let mut out = Vec::new();
         self.cleanup_peer_state(peer, now, &mut out);
@@ -190,47 +190,20 @@ impl PeerGroupEngine {
         self.disconnect_peer_internal(peer, PeerDisconnectReason::Backpressure, now)
     }
 
-    /// 定时器滴答：每 1 秒向已连接成员发心跳，超过 3 秒无回包只断开超时成员。
-    pub fn on_tick(&mut self, now: Instant) -> Vec<CoreAction> {
-        let mut out = Vec::new();
-        let mut timed_out = Vec::new();
-
-        for peer in self.peers.values_mut() {
-            if now.duration_since(peer.last_rx) > HEARTBEAT_TIMEOUT {
-                timed_out.push(peer.device_id);
-                continue;
-            }
-            if now.duration_since(peer.last_ping) >= PING_INTERVAL {
-                peer.last_ping = now;
-                peer.ping_nonce = peer.ping_nonce.wrapping_add(1);
-                if peer.ping_inflight.is_none() {
-                    peer.ping_inflight = Some((peer.ping_nonce, now));
-                }
-                let nonce = peer.ping_inflight.map_or(peer.ping_nonce, |(n, _)| n);
-                out.push(CoreAction::Send { to: peer.device_id, frame: Frame::Ping { nonce } });
-            }
-        }
-
-        for peer in timed_out {
-            out.extend(self.disconnect_peer_internal(peer, PeerDisconnectReason::HeartbeatTimeout, now));
-        }
-        out
-    }
-
-    pub(crate) fn on_membership_sync(
+    pub(super) fn on_membership_sync(
         &mut self,
         from: DeviceId,
         rev: u64,
         author_id: DeviceId,
-        members: Vec<WireMember>,
+        members: Vec<GroupMember>,
         now: Instant,
         out: &mut Vec<CoreAction>,
     ) {
         match self.membership.apply_sync(rev, author_id, members, self.switches.auto_trust_peer_introduced()) {
             MembershipSyncOutcome::Accepted { forward, reply, newly_revoked, newly_pending, .. } => {
-                out.extend(self.broadcast_frame(forward, Some(from)));
+                out.extend(self.broadcast_message(forward, Some(from)));
                 if let Some(merged_reply) = reply {
-                    out.push(CoreAction::Send { to: from, frame: merged_reply });
+                    out.push(CoreAction::Send { to: from, message: merged_reply });
                 }
                 for pending in newly_pending {
                     out.push(CoreAction::PendingPeerApproval(pending));
@@ -249,7 +222,7 @@ impl PeerGroupEngine {
                 }
             }
             MembershipSyncOutcome::LocalNewer { reply } => {
-                out.push(CoreAction::Send { to: from, frame: reply });
+                out.push(CoreAction::Send { to: from, message: reply });
             }
             MembershipSyncOutcome::Ignored => {}
         }

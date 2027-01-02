@@ -1,6 +1,8 @@
 //! 本机屏组：单台设备从操作系统读取到的全部物理屏幕，作为不可拆改的刚体。
 
-use kvm_proto::{DeviceId, ScreenId, ScreenKind, WireDisplayGroup, WireScreen};
+use kvm_event::DeviceId;
+
+use crate::types::{ScreenId, ScreenKind};
 
 /// 逻辑坐标系下的轴对齐矩形。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -102,18 +104,6 @@ impl Screen {
     }
 }
 
-impl From<WireScreen> for Screen {
-    fn from(s: WireScreen) -> Self {
-        Self { id: s.id, x: s.x, y: s.y, w: s.w, h: s.h, scale_milli: s.scale_milli, kind: s.kind }
-    }
-}
-
-impl From<Screen> for WireScreen {
-    fn from(s: Screen) -> Self {
-        Self { id: s.id, x: s.x, y: s.y, w: s.w, h: s.h, scale_milli: s.scale_milli, kind: s.kind }
-    }
-}
-
 /// 世界坐标下的一块屏幕矩形。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorldScreen {
@@ -187,33 +177,9 @@ impl DisplayGroup {
         let mut parts: Vec<String> = self
             .screens
             .iter()
-            .map(|s| format!("{}:{}x{}@{},{}*{}/{}", s.id, s.w, s.h, s.x, s.y, s.scale_milli, s.kind.to_wire()))
+            .map(|s| format!("{}:{}x{}@{},{}*{}/{}", s.id, s.w, s.h, s.x, s.y, s.scale_milli, s.kind.signature_tag()))
             .collect();
         parts.sort();
         parts.join("+")
-    }
-}
-
-impl From<WireDisplayGroup> for DisplayGroup {
-    fn from(g: WireDisplayGroup) -> Self {
-        Self {
-            device_id: g.device_id,
-            display_rev: g.display_rev,
-            online: g.online,
-            primary: g.primary,
-            screens: g.screens.into_iter().map(Screen::from).collect(),
-        }
-    }
-}
-
-impl From<DisplayGroup> for WireDisplayGroup {
-    fn from(g: DisplayGroup) -> Self {
-        Self {
-            device_id: g.device_id,
-            display_rev: g.display_rev,
-            online: g.online,
-            primary: g.primary,
-            screens: g.screens.into_iter().map(WireScreen::from).collect(),
-        }
     }
 }

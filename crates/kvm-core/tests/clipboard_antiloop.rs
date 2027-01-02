@@ -1,5 +1,8 @@
-use kvm_core::{ClipboardState, LocalClipboardOutcome, RemoteOfferOutcome, sha256_text};
-use kvm_proto::{ClipboardRejectReason, DEFAULT_CLIPBOARD_MAX_BYTES, DeviceId, Frame};
+use kvm_core::{
+    ClipboardRejectReason, ClipboardState, DEFAULT_CLIPBOARD_MAX_BYTES, LocalClipboardOutcome, PeerMessage,
+    RemoteOfferOutcome, sha256_text,
+};
+use kvm_event::DeviceId;
 
 fn dev(id: u8) -> DeviceId {
     DeviceId([id; 32])
@@ -28,7 +31,7 @@ fn clipboard_two_layer_antiloop_prevents_a_to_b_to_a_ping_pong() {
     );
     let (to, fetch) = clip_b.request_fetch_if_needed(true).expect("should request fetch");
     assert_eq!(to, dev_a);
-    assert_eq!(fetch, Frame::ClipboardFetch { rev: offer_a.rev, owner: dev_a });
+    assert_eq!(fetch, PeerMessage::ClipboardFetch { rev: offer_a.rev, owner: dev_a });
     // Duplicate demand before new offer does not spam ClipboardFetch.
     assert!(clip_b.request_fetch_if_needed(true).is_none());
 
@@ -151,7 +154,7 @@ fn superseded_apply_failure_does_not_clear_newer_inflight_fetch_or_pending_apply
     ));
     assert_eq!(
         clip_b.request_fetch_if_needed(true),
-        Some((dev_a, Frame::ClipboardFetch { rev: 2, owner: dev_a })),
+        Some((dev_a, kvm_core::PeerMessage::ClipboardFetch { rev: 2, owner: dev_a })),
         "newer offer rev 2 starts in-flight fetch"
     );
 

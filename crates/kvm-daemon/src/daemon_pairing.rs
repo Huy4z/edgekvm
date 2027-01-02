@@ -6,10 +6,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use anyhow::{Result, anyhow};
-use kvm_proto::DeviceId;
+use kvm_event::DeviceId;
 use kvm_transport::{
-    Identity, LanDiscovery, LocalPairingInfo, PairingConfig, PairingConnection, PairingGuard, PairingOutcome,
-    PairingPrompt, PendingPairing, SharedTrustStore, pair_as_responder, pair_with_peer,
+    Identity, LanDiscovery, LocalPairingInfo, PairingConfig, PairingGuard, PairingOutcome, PairingPrompt,
+    PairingTransport, PendingPairing, SharedTrustStore, pair_as_responder, pair_with_peer,
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
@@ -160,7 +160,7 @@ impl PairingManager {
     }
 
     /// 作为应答方处理单端口 ALPN 分发过来的入站配对连接。
-    pub(crate) fn spawn_responder(&self, conn: PairingConnection) {
+    pub(crate) fn spawn_responder(&self, conn: Box<dyn PairingTransport>) {
         let local_id: DeviceId = self.identity.fingerprint.device_id();
         let guard = self.guard.clone();
         let allow = self.allow_discovery_and_pairing.clone();

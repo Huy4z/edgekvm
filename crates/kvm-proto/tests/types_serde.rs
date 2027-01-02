@@ -1,9 +1,9 @@
 //! 协议数据结构在本地控制接口与配置文件中的 JSON 序列化测试。
 
-use kvm_proto::{
-    ClipboardRejectReason, ControlChannel, DeviceId, EdgeSide, OsKind, RevokeReason, ScreenId, ScreenKind,
-    WireDisplayGroup, WireGroupPlacement, WireMember, WireScreen,
-};
+use kvm_core::{ClipboardRejectReason, ControlChannel, RevokeReason};
+use kvm_event::{DeviceId, OsKind};
+use kvm_layout::{EdgeSide, ScreenId, ScreenKind};
+use kvm_proto::{WireDisplayGroup, WireGroupPlacement, WireMember, WireScreen};
 
 #[test]
 fn shared_wire_dtos_roundtrip_through_json() {

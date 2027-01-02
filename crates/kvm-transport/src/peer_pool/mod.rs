@@ -1,61 +1,48 @@
 //! Symmetric multi-device peer pool: one listener port per device, deterministic
-//! initiator selection, per-peer heartbeats, and isolated backpressure handling.
+//! initiator selection, per-peer heartbeats, and isolated bounded backpressure handling.
+//!
+//! Aggregation channels are bounded and designed so that losing a critical state
+//! transition is impossible while total memory stays bounded regardless of consumer
+//! speed:
+//! - lifecycle events are stored in a per-device coalesced slot map (`EventSlots`), at
+//!   most two transitions per device (a pending `Disconnected` followed by the newest
+//!   `Connected`, or just the newest `Disconnected`), so flapping never grows memory;
+//! - inbound fast frames are kept per source device with a fixed per-device quota, and
+//!   every frame is tagged with the link epoch that produced it so frames from a stale
+//!   connection can never be delivered after a reconnect;
+//! - a full per-device inbox disconnects only the offending peer, never an innocent peer
+//!   sharing the pool.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use kvm_proto::{DEFAULT_CLIPBOARD_MAX_BYTES, DeviceId, Frame};
+use kvm_event::DeviceId;
+use kvm_proto::Frame;
 use tokio::net::ToSocketAddrs;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc};
 use tokio::task::JoinHandle;
 use tracing::warn;
 
 use crate::channel::{PeerLinkConfig, PeerLinkSender};
-use crate::pairing_tls::PairingConnection;
 use crate::peer_listener::TcpTlsBackend;
-use crate::slow_channel::{DEFAULT_CLIPBOARD_CHUNK_BYTES, DEFAULT_SLOW_SEND_QUEUE, SlowLink, SlowLinkConfig};
+use crate::slow_channel::{DEFAULT_SLOW_EVENTS_QUEUE, SlowLink, SlowLinkConfig};
+use crate::transport_trait::PairingTransport;
 use crate::transport_trait::{TransportBackend, TransportContext, TrustedSet};
 use crate::{Identity, SendError, SharedTrustStore, TransportError};
 
-pub const PING_INTERVAL: Duration = Duration::from_secs(1);
-pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(3);
-pub const DEFAULT_RECONNECT_INTERVAL: Duration = Duration::from_millis(500);
-pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-pub const DEFAULT_CHANNEL_SEND_QUEUE: usize = 4096;
+mod channels;
+#[cfg(test)]
+mod tests;
+pub(crate) use channels::{EventSlots, Inbox, lock_events, lock_inbox};
 
-#[derive(Debug, Clone)]
-pub struct PeerPoolConfig {
-    pub ping_interval: Duration,
-    pub heartbeat_timeout: Duration,
-    pub handshake_timeout: Duration,
-    pub reconnect_interval: Duration,
-    pub max_clipboard_bytes: usize,
-    pub clipboard_chunk_bytes: usize,
-    pub send_queue_capacity: usize,
-    pub recv_queue_capacity: usize,
-    pub write_batch_bytes: usize,
-    pub slow_send_queue_capacity: usize,
-}
-
-impl Default for PeerPoolConfig {
-    fn default() -> Self {
-        Self {
-            ping_interval: PING_INTERVAL,
-            heartbeat_timeout: HEARTBEAT_TIMEOUT,
-            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
-            reconnect_interval: DEFAULT_RECONNECT_INTERVAL,
-            max_clipboard_bytes: DEFAULT_CLIPBOARD_MAX_BYTES,
-            clipboard_chunk_bytes: DEFAULT_CLIPBOARD_CHUNK_BYTES,
-            send_queue_capacity: DEFAULT_CHANNEL_SEND_QUEUE,
-            recv_queue_capacity: DEFAULT_CHANNEL_SEND_QUEUE,
-            write_batch_bytes: crate::channel::DEFAULT_WRITE_BATCH_BYTES,
-            slow_send_queue_capacity: DEFAULT_SLOW_SEND_QUEUE,
-        }
-    }
-}
+mod config;
+pub use config::{
+    DEFAULT_CHANNEL_SEND_QUEUE, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_INBOX_PER_PEER_QUEUE, DEFAULT_INBOX_QUEUE,
+    DEFAULT_PAIRING_QUEUE, DEFAULT_RECONNECT_INTERVAL, DEFAULT_SLOW_LINK_QUEUE, HEARTBEAT_TIMEOUT,
+    MAX_PENDING_EVENTS_PER_DEVICE, MAX_QUEUE_CAPACITY, PING_INTERVAL, PeerPoolConfig,
+};
 
 /// Public snapshot of one active fast-control link (initiated by the smaller DeviceId to prevent duplicates).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +57,14 @@ pub struct PeerInfo {
 pub enum PeerEvent {
     Connected { device_id: DeviceId, peer_addr: SocketAddr, initiated_by_local: bool },
     Disconnected { device_id: DeviceId, reason: DisconnectReason },
+}
+
+impl PeerEvent {
+    pub(crate) fn device_id(&self) -> DeviceId {
+        match self {
+            Self::Connected { device_id, .. } | Self::Disconnected { device_id, .. } => *device_id,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +93,20 @@ pub(crate) struct PoolState {
     pub(crate) shutdown: bool,
 }
 
+/// 锁定连接池内部状态；若锁中毒（例如持有者 panic），记录告警并恢复内部状态。
+///
+/// 锁顺序纪律：`lock_state` 永远先于 `lock_inbox` 与 `lock_events` 获取，
+/// 且 `lock_inbox` 与 `lock_events` 永不同时持有；唤醒 `Notify` 一律在释放全部锁之后执行。
+pub(crate) fn lock_state(inner: &PeerPoolInner) -> std::sync::MutexGuard<'_, PoolState> {
+    match inner.state.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            warn!("peer pool state lock poisoned; recovering inner state");
+            poisoned.into_inner()
+        }
+    }
+}
+
 pub(crate) struct PeerPoolInner {
     pub(crate) local_id: DeviceId,
     pub(crate) config: PeerPoolConfig,
@@ -106,14 +115,14 @@ pub(crate) struct PeerPoolInner {
     pub(crate) backend: Arc<dyn TransportBackend>,
     pub(crate) trusted: TrustedSet,
     pub(crate) state: Mutex<PoolState>,
-    pub(crate) events_tx: mpsc::UnboundedSender<PeerEvent>,
-    pub(crate) events_rx: AsyncMutex<mpsc::UnboundedReceiver<PeerEvent>>,
-    pub(crate) inbox_tx: mpsc::UnboundedSender<(DeviceId, Frame)>,
-    pub(crate) inbox_rx: AsyncMutex<mpsc::UnboundedReceiver<(DeviceId, Frame)>>,
-    pub(crate) slow_tx: mpsc::UnboundedSender<SlowLink>,
-    pub(crate) slow_rx: AsyncMutex<mpsc::UnboundedReceiver<SlowLink>>,
-    pub(crate) pairing_tx: mpsc::UnboundedSender<PairingConnection>,
-    pub(crate) pairing_rx: AsyncMutex<mpsc::UnboundedReceiver<PairingConnection>>,
+    pub(crate) events: Mutex<EventSlots>,
+    pub(crate) events_notify: Notify,
+    pub(crate) inbox: Mutex<Inbox>,
+    pub(crate) inbox_notify: Notify,
+    pub(crate) slow_tx: mpsc::Sender<SlowLink>,
+    pub(crate) slow_rx: AsyncMutex<mpsc::Receiver<SlowLink>>,
+    pub(crate) pairing_tx: mpsc::Sender<Box<dyn PairingTransport>>,
+    pub(crate) pairing_rx: AsyncMutex<mpsc::Receiver<Box<dyn PairingTransport>>>,
 }
 
 impl PeerPoolInner {
@@ -130,6 +139,7 @@ impl PeerPoolInner {
             max_clipboard_bytes: self.max_clipboard_bytes.load(Ordering::Relaxed),
             send_queue: self.config.slow_send_queue_capacity.max(1),
             chunk_bytes: self.config.clipboard_chunk_bytes.max(1),
+            events_queue: DEFAULT_SLOW_EVENTS_QUEUE,
         }
     }
 
@@ -166,6 +176,7 @@ impl PeerPool {
         bind_addr: impl ToSocketAddrs,
         config: PeerPoolConfig,
     ) -> Result<Self, TransportError> {
+        config.validate()?;
         let addr = tokio::net::lookup_host(bind_addr)
             .await?
             .next()
@@ -181,10 +192,8 @@ impl PeerPool {
         let listener = backend.bind(addr, context).await?;
         let local_addr = listener.local_addr()?;
 
-        let (events_tx, events_rx) = mpsc::unbounded_channel();
-        let (inbox_tx, inbox_rx) = mpsc::unbounded_channel();
-        let (slow_tx, slow_rx) = mpsc::unbounded_channel();
-        let (pairing_tx, pairing_rx) = mpsc::unbounded_channel();
+        let (slow_tx, slow_rx) = mpsc::channel(config.slow_link_queue_capacity.max(1));
+        let (pairing_tx, pairing_rx) = mpsc::channel(config.pairing_queue_capacity.max(1));
         let max_clipboard_bytes = Arc::new(AtomicUsize::new(config.max_clipboard_bytes));
         let inner = Arc::new(PeerPoolInner {
             local_id,
@@ -194,10 +203,10 @@ impl PeerPool {
             backend,
             trusted,
             state: Mutex::new(PoolState::default()),
-            events_tx,
-            events_rx: AsyncMutex::new(events_rx),
-            inbox_tx,
-            inbox_rx: AsyncMutex::new(inbox_rx),
+            events: Mutex::new(EventSlots::default()),
+            events_notify: Notify::new(),
+            inbox: Mutex::new(Inbox::default()),
+            inbox_notify: Notify::new(),
             slow_tx,
             slow_rx: AsyncMutex::new(slow_rx),
             pairing_tx,
@@ -206,6 +215,17 @@ impl PeerPool {
         let accept_task = tokio::spawn(crate::peer_driver::accept_loop(inner.clone(), listener));
         let maintenance_task = tokio::spawn(crate::peer_driver::maintenance_loop(inner.clone()));
         Ok(Self { inner, local_addr, accept_task, maintenance_task })
+    }
+
+    /// Number of pending lifecycle events currently queued (bounded; tests/diagnostics).
+    pub fn pending_event_count(&self) -> usize {
+        lock_events(&self.inner).len()
+    }
+
+    /// Number of pending inbound frames currently queued across all peers (tests/diagnostics).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn pending_inbox_count(&self) -> usize {
+        lock_inbox(&self.inner).total
     }
 
     pub fn local_id(&self) -> DeviceId {
@@ -217,7 +237,7 @@ impl PeerPool {
     }
 
     pub fn connected_peers(&self) -> Vec<PeerInfo> {
-        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let state = lock_state(&self.inner);
         let mut peers: Vec<PeerInfo> = state
             .links
             .iter()
@@ -232,7 +252,7 @@ impl PeerPool {
     }
 
     pub fn is_connected(&self, device_id: DeviceId) -> bool {
-        self.inner.state.lock().unwrap_or_else(|e| e.into_inner()).links.contains_key(&device_id)
+        lock_state(&self.inner).links.contains_key(&device_id)
     }
 
     pub fn is_trusted(&self, device_id: DeviceId) -> bool {
@@ -266,7 +286,7 @@ impl PeerPool {
         };
         self.inner.trusted.trust_device(device_id);
         {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = lock_state(&self.inner);
             if state.shutdown {
                 return;
             }
@@ -284,44 +304,52 @@ impl PeerPool {
     /// Drop only the active fast-control link for a transient fault (keeping trust & cached addresses for reconnect).
     pub fn disconnect_peer(&self, device_id: DeviceId, reason: DisconnectReason) {
         let removed = {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.links.remove(&device_id)
+            let mut state = lock_state(&self.inner);
+            let removed = state.links.remove(&device_id);
+            lock_inbox(&self.inner).clear_peer(device_id);
+            if removed.is_some() {
+                lock_events(&self.inner).push(PeerEvent::Disconnected { device_id, reason });
+            }
+            removed
         };
         if let Some(link) = removed {
             link.driver.abort();
             drop(link.sender);
-            let _ = self.inner.events_tx.send(PeerEvent::Disconnected { device_id, reason });
+            self.inner.events_notify.notify_one();
         }
     }
 
     /// Revoke trust and immediately drop any active link to that device.
+    ///
+    /// Ordering: revoke from the live trusted set **first**, then remove the link, purge
+    /// queued inbound frames (`state -> inbox`), and enqueue `Disconnected(Revoked)`
+    /// (`state -> events`) while still holding `state` so no concurrent reconnect can
+    /// overtake this transition.
     pub fn revoke_peer(&self, device_id: DeviceId) {
         self.inner.trusted.revoke_device(device_id);
         let removed = {
-            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = lock_state(&self.inner);
             state.peer_addrs.remove(&device_id);
             state.dialing.remove(&device_id);
-            state.links.remove(&device_id)
+            let removed = state.links.remove(&device_id);
+            lock_inbox(&self.inner).clear_peer(device_id);
+            if removed.is_some() {
+                lock_events(&self.inner).push(PeerEvent::Disconnected { device_id, reason: DisconnectReason::Revoked });
+            }
+            removed
         };
         if let Some(link) = removed {
             link.driver.abort();
             drop(link.sender);
-            let _ = self.inner.events_tx.send(PeerEvent::Disconnected { device_id, reason: DisconnectReason::Revoked });
+            self.inner.events_notify.notify_one();
         }
     }
 
     /// Synchronize live trust state from the persistent trust store.
     pub fn sync_trust_store(&self, store: &SharedTrustStore) -> Result<(), TransportError> {
-        let (wanted, wanted_ids) = {
-            let guard =
-                store.read().map_err(|_| TransportError::TrustStore("trust store lock poisoned".to_string()))?;
-            let mut wanted = Vec::new();
-            let mut wanted_ids = HashSet::new();
-            for peer in guard.peers().filter(|peer| !peer.revoked) {
-                wanted_ids.insert(peer.device_id);
-                wanted.push((peer.device_id, peer.last_addrs.clone()));
-            }
-            (wanted, wanted_ids)
+        let (wanted, wanted_ids): (Vec<_>, HashSet<DeviceId>) = {
+            let guard = crate::trust::read_trust_store(store);
+            guard.peers().filter(|p| !p.revoked).map(|p| ((p.device_id, p.last_addrs.clone()), p.device_id)).unzip()
         };
         for (device_id, addrs) in wanted {
             self.upsert_trusted_peer(device_id, addrs);
@@ -348,10 +376,7 @@ impl PeerPool {
 
     /// Non-blocking fast-control send. A full queue drops only that peer.
     pub fn try_send(&self, device_id: DeviceId, frame: Frame) -> Result<(), SendError> {
-        let link = {
-            let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.links.get(&device_id).map(|link| (link.epoch, link.sender.clone()))
-        };
+        let link = lock_state(&self.inner).links.get(&device_id).map(|link| (link.epoch, link.sender.clone()));
         let Some((epoch, sender)) = link else {
             return Err(SendError::Closed);
         };
@@ -367,26 +392,52 @@ impl PeerPool {
     }
 
     pub async fn recv_frame(&self) -> Option<(DeviceId, Frame)> {
-        self.inner.inbox_rx.lock().await.recv().await
+        loop {
+            let notified = self.inner.inbox_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(item) = self.inner.pop_inbox() {
+                return Some(item);
+            }
+            if self.inner.is_shutdown() {
+                return None;
+            }
+            notified.await;
+        }
     }
 
     pub fn try_recv_frame(&self) -> Option<(DeviceId, Frame)> {
-        self.inner.inbox_rx.try_lock().ok()?.try_recv().ok()
+        self.inner.pop_inbox()
     }
 
     pub async fn next_event(&self) -> Option<PeerEvent> {
-        self.inner.events_rx.lock().await.recv().await
+        loop {
+            let notified = self.inner.events_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(event) = self.try_pop_event() {
+                return Some(event);
+            }
+            if self.inner.is_shutdown() {
+                return None;
+            }
+            notified.await;
+        }
     }
 
     pub fn try_next_event(&self) -> Option<PeerEvent> {
-        self.inner.events_rx.try_lock().ok()?.try_recv().ok()
+        self.try_pop_event()
+    }
+
+    fn try_pop_event(&self) -> Option<PeerEvent> {
+        lock_events(&self.inner).pop_any()
     }
 
     pub async fn next_slow(&self) -> Option<SlowLink> {
         self.inner.slow_rx.lock().await.recv().await
     }
 
-    pub async fn next_pairing(&self) -> Option<PairingConnection> {
+    pub async fn next_pairing(&self) -> Option<Box<dyn PairingTransport>> {
         self.inner.pairing_rx.lock().await.recv().await
     }
 
@@ -395,10 +446,7 @@ impl PeerPool {
         if device_id == self.inner.local_id || !self.inner.trusted.is_device_trusted(device_id) {
             return Err(TransportError::Untrusted);
         }
-        let addrs = {
-            let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.peer_addrs.get(&device_id).cloned().unwrap_or_default()
-        };
+        let addrs = lock_state(&self.inner).peer_addrs.get(&device_id).cloned().unwrap_or_default();
         if addrs.is_empty() {
             return Err(TransportError::InvalidAddress("peer has no known address".to_string()));
         }
@@ -416,6 +464,12 @@ impl PeerPool {
             }
         }
         Err(last_err.unwrap_or_else(|| TransportError::Protocol("slow channel dial failed".to_string())))
+    }
+}
+
+impl PeerPoolInner {
+    pub(crate) fn is_shutdown(&self) -> bool {
+        lock_state(self).shutdown
     }
 }
 

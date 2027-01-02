@@ -6,7 +6,7 @@ mod support;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
-use kvm_proto::OsKind;
+use kvm_event::OsKind;
 use kvm_transport::{DiscoveryConfig, DiscoveryInterface, InMemoryDiscoveryHub, LanDiscovery};
 
 fn nic(name: &str, ip: &str, mask: &str) -> DiscoveryInterface {
@@ -14,7 +14,7 @@ fn nic(name: &str, ip: &str, mask: &str) -> DiscoveryInterface {
 }
 
 fn config(
-    id: kvm_proto::DeviceId,
+    id: kvm_event::DeviceId,
     name: &str,
     tcp_port: u16,
     trust: &kvm_transport::SharedTrustStore,

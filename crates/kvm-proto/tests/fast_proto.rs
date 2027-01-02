@@ -1,9 +1,12 @@
 //! 快通道新版帧的公开边界测试：往返、截断、越界与畸形输入拒绝。
 
+use kvm_core::{ControlChannel, RevokeReason};
+use kvm_event::DeviceId;
+use kvm_layout::{EdgeSide, ScreenId, ScreenKind};
 use kvm_proto::{
-    ALPN_BUSINESS, ALPN_PAIRING, ChannelRole, ControlChannel, DEFAULT_CLIPBOARD_MAX_BYTES, DeviceId, EdgeSide, Frame,
-    HEADER_LEN, MAX_FAST_FRAME_PAYLOAD, MAX_SLOW_CHUNK_LEN, PROTOCOL_VERSION, ProtoError, RevokeReason, ScreenId,
-    ScreenKind, WireDisplayGroup, WireGroupPlacement, WireMember, WireScreen, decode, decode_header,
+    ALPN_BUSINESS, ALPN_PAIRING, ChannelRole, DEFAULT_CLIPBOARD_MAX_BYTES, Frame, HEADER_LEN, MAX_FAST_FRAME_PAYLOAD,
+    MAX_SLOW_CHUNK_LEN, PROTOCOL_VERSION, ProtoError, WireDisplayGroup, WireGroupPlacement, WireMember, WireScreen,
+    decode, decode_header,
 };
 
 fn device(seed: u8) -> DeviceId {

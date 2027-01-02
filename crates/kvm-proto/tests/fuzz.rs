@@ -1,5 +1,6 @@
 //! 三套编解码器的随机畸形字节模糊测试：任何输入都不得 panic。
 
+use kvm_event::DeviceId;
 use kvm_proto::{Frame, PairingFrame, SlowFrame, decode as decode_fast, decode_header as header_fast, pairing, slow};
 
 struct Rng(u64);
@@ -95,17 +96,16 @@ fn mutated_valid_frames_never_panic_in_any_codec() {
     let mut rng = Rng::new(0xDEAD_BEEF_CAFE_BABE);
     let fast = Frame::LayoutSnapshot {
         rev: 9,
-        author_id: kvm_proto::DeviceId([1; 32]),
-        groups: vec![kvm_proto::WireGroupPlacement { device_id: kvm_proto::DeviceId([2; 32]), x: -10, y: 20 }],
+        author_id: DeviceId([1; 32]),
+        groups: vec![kvm_proto::WireGroupPlacement { device_id: DeviceId([2; 32]), x: -10, y: 20 }],
     }
     .to_bytes();
     let slow_frame =
-        SlowFrame::DataStart { rev: 1, owner: kvm_proto::DeviceId([3; 32]), total_len: 100, sha256: [4; 32] }
-            .to_bytes();
+        SlowFrame::DataStart { rev: 1, owner: DeviceId([3; 32]), total_len: 100, sha256: [4; 32] }.to_bytes();
     let pairing = PairingFrame::PairingComplete {
         accepted: true,
         members: vec![kvm_proto::WireMember {
-            device_id: kvm_proto::DeviceId([5; 32]),
+            device_id: DeviceId([5; 32]),
             display_name: "peer".to_string(),
             revoked: false,
             last_addrs: vec!["10.0.0.2:24800".to_string()],

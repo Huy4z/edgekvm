@@ -1,11 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
-use kvm_core::{CoreAction, FocusMode, GrabMask, HEARTBEAT_TIMEOUT, PeerGroupEngine};
+use kvm_core::{CoreAction, FocusMode, GrabMask, PeerGroupEngine, PeerMessage};
 use kvm_event::keycode::{BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, KEY_A, KEY_BACKSPACE, KEY_LEFTALT, KEY_LEFTCTRL, KEY_Q};
-use kvm_event::{InputEvent, PressKind, ScrollAxis};
-use kvm_layout::{DisplayGroup, Screen};
-use kvm_proto::{DeviceId, Frame, ScreenId, ScreenKind};
+use kvm_event::{DeviceId, InputEvent, PressKind, ScrollAxis};
+use kvm_layout::{DisplayGroup, Screen, ScreenId, ScreenKind};
 
 struct Rng(u64);
 
@@ -54,7 +53,7 @@ impl SimNode {
     fn apply_local_actions(
         &mut self,
         actions: Vec<CoreAction>,
-        out_frames: &mut Vec<(u8, u8, Frame)>,
+        out_messages: &mut Vec<(u8, u8, PeerMessage)>,
         disconnects: &mut Vec<(u8, u8)>,
         self_id: u8,
     ) {
@@ -69,8 +68,8 @@ impl SimNode {
                         }
                     }
                 }
-                CoreAction::Send { to, frame } => {
-                    out_frames.push((self_id, to.0[0], frame));
+                CoreAction::Send { to, message } => {
+                    out_messages.push((self_id, to.0[0], message));
                 }
                 CoreAction::DisconnectPeer { peer, .. } => {
                     disconnects.push((self_id, peer.0[0]));
@@ -83,7 +82,7 @@ impl SimNode {
 
 /// 400-round deterministic randomized multi-peer stress test verifying the core anti-stuck-key
 /// invariant across 4 devices, random inputs, clicks, focus modes, shortcuts, preemptions,
-/// 1-hop handoffs, escape hotkeys, disconnects, heartbeat timeouts, backpressure, and switches.
+/// 1-hop handoffs, escape hotkeys, disconnects, local activity reclaim, backpressure, and switches.
 #[test]
 fn random_400_rounds_never_leave_stuck_keys_or_buttons() {
     let mut rng = Rng(0xC0DE_5AFE_1337_9901);
@@ -115,7 +114,7 @@ fn random_400_rounds_never_leave_stuck_keys_or_buttons() {
             }
         }
 
-        let mut in_flight: Vec<(u8, u8, Frame)> = Vec::new();
+        let mut in_flight: Vec<(u8, u8, PeerMessage)> = Vec::new();
         let mut pending_disconnects: Vec<(u8, u8)> = Vec::new();
 
         for _step in 0..160 {
@@ -193,11 +192,8 @@ fn random_400_rounds_never_leave_stuck_keys_or_buttons() {
                     }
                 }
                 _ => {
-                    // Advance time by > HEARTBEAT_TIMEOUT occasionally or normal tick.
-                    if rng.range(5) == 0 {
-                        now += HEARTBEAT_TIMEOUT + Duration::from_millis(5);
-                    }
-                    nodes.get_mut(&actor).unwrap().engine.on_tick(now)
+                    // Local physical activity reclaims all incoming leases immediately.
+                    nodes.get_mut(&actor).unwrap().engine.on_local_activity()
                 }
             };
 
@@ -217,14 +213,14 @@ fn random_400_rounds_never_leave_stuck_keys_or_buttons() {
                 }
             }
 
-            // Deliver up to 16 frames in flight (sometimes dropping a frame on disconnected links).
+            // Deliver up to 16 messages in flight (sometimes dropping a message on disconnected links).
             let mut delivered = 0;
             while !in_flight.is_empty() && delivered < 16 {
                 let idx = rng.range(in_flight.len());
-                let (from, to, frame) = in_flight.swap_remove(idx);
+                let (from, to, message) = in_flight.swap_remove(idx);
                 delivered += 1;
                 if let Some(target) = nodes.get_mut(&to) {
-                    let next = target.engine.on_frame(dev(from), frame, now);
+                    let next = target.engine.on_message(dev(from), message, now);
                     target.apply_local_actions(next, &mut in_flight, &mut pending_disconnects, to);
                 }
             }

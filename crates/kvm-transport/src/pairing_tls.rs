@@ -1,12 +1,16 @@
 //! 配对专用 TLS 1.3 通道：ALPN 固定为 `edgekvm-pair/1`，允许未知自签名证书
 //! 完成握手，但仍强制校验 TLS 1.3 握手中的私钥签名（证明对端持有该证书私钥）。
+//!
+//! 配对连接通过 [`PairingTransport`] 抽象暴露给上层配对状态机；具体 TCP+mTLS
+//! 实现同时通过 [`TcpTlsPairingBackend`] 接入可插拔的 [`PairingBackend`] 接缝。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use kvm_event::DeviceId;
 use kvm_proto::pairing::{PAIRING_HEADER_LEN, decode_header, decode_payload};
-use kvm_proto::{ALPN_PAIRING, DeviceId, PairingFrame};
+use kvm_proto::{ALPN_PAIRING, PairingFrame};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -19,6 +23,9 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::pairing::{PAIRING_EXPORTER_LABEL, PairingCode, derive_code_raw, pairing_context};
 use crate::tls::classify_handshake_error;
+use crate::transport_trait::{
+    BoxFuture, PairingBackend, PairingListener as PairingListenerTrait, PairingTransport, TransportContext,
+};
 use crate::{Fingerprint, Identity, TransportError};
 
 /// 建立配对通道的 TLS 配置。
@@ -217,16 +224,43 @@ impl PairingConnection {
     }
 }
 
+impl PairingTransport for PairingConnection {
+    fn peer_addr(&self) -> Result<SocketAddr, TransportError> {
+        PairingConnection::peer_addr(self)
+    }
+
+    fn peer_fingerprint(&self) -> Option<Fingerprint> {
+        PairingConnection::peer_fingerprint(self)
+    }
+
+    fn derive_pairing_code(&self, local: DeviceId, peer: DeviceId) -> Result<PairingCode, TransportError> {
+        PairingConnection::derive_pairing_code(self, local, peer)
+    }
+
+    fn send_frame<'a>(&'a mut self, frame: &'a PairingFrame) -> BoxFuture<'a, Result<(), TransportError>> {
+        Box::pin(PairingConnection::send_frame(self, frame))
+    }
+
+    fn recv_frame(&mut self) -> BoxFuture<'_, Result<PairingFrame, TransportError>> {
+        Box::pin(PairingConnection::recv_frame(self))
+    }
+}
+
 /// 监听配对通道的 TCP 监听器；业务通道监听器使用独立的严格 `PinnedVerifier`。
 pub struct PairingListener {
     inner: tokio::net::TcpListener,
     acceptor: TlsAcceptor,
+    handshake_timeout: Duration,
 }
 
 impl PairingListener {
-    pub async fn bind(addr: impl ToSocketAddrs, setup: &PairingTlsSetup) -> Result<Self, TransportError> {
+    pub async fn bind(
+        addr: impl ToSocketAddrs,
+        setup: &PairingTlsSetup,
+        handshake_timeout: Duration,
+    ) -> Result<Self, TransportError> {
         let inner = tokio::net::TcpListener::bind(addr).await?;
-        Ok(Self { inner, acceptor: TlsAcceptor::from(setup.server.clone()) })
+        Ok(Self { inner, acceptor: TlsAcceptor::from(setup.server.clone()), handshake_timeout })
     }
 
     pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
@@ -239,12 +273,8 @@ impl PairingListener {
         Ok((tcp, peer_addr))
     }
 
-    pub async fn handshake(
-        &self,
-        tcp: TcpStream,
-        handshake_timeout: Duration,
-    ) -> Result<PairingConnection, TransportError> {
-        let stream = timeout(handshake_timeout, self.acceptor.accept(tcp))
+    pub async fn handshake(&self, tcp: TcpStream) -> Result<PairingConnection, TransportError> {
+        let stream = timeout(self.handshake_timeout, self.acceptor.accept(tcp))
             .await
             .map_err(|_| TransportError::Timeout)?
             .map_err(classify_handshake_error)?;
@@ -254,9 +284,22 @@ impl PairingListener {
         Ok(PairingConnection::Server(stream))
     }
 
-    pub async fn accept(&self, handshake_timeout: Duration) -> Result<PairingConnection, TransportError> {
+    pub async fn accept(&self) -> Result<PairingConnection, TransportError> {
         let (tcp, _) = self.accept_tcp().await?;
-        self.handshake(tcp, handshake_timeout).await
+        self.handshake(tcp).await
+    }
+}
+
+impl PairingListenerTrait for PairingListener {
+    fn local_addr(&self) -> Result<SocketAddr, TransportError> {
+        PairingListener::local_addr(self).map_err(TransportError::Io)
+    }
+
+    fn accept_pairing(&self) -> BoxFuture<'_, Result<Box<dyn PairingTransport>, TransportError>> {
+        Box::pin(async move {
+            let conn = PairingListener::accept(self).await?;
+            Ok(Box::new(conn) as Box<dyn PairingTransport>)
+        })
     }
 }
 
@@ -277,4 +320,40 @@ pub async fn connect_pairing(
         return Err(TransportError::Handshake("pairing connection ALPN mismatch".to_string()));
     }
     Ok(PairingConnection::Client(stream))
+}
+
+/// Default concrete pairing backend: TCP + TLS 1.3 (`edgekvm-pair/1`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TcpTlsPairingBackend;
+
+impl TcpTlsPairingBackend {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl PairingBackend for TcpTlsPairingBackend {
+    fn dial_pairing(
+        &self,
+        addr: SocketAddr,
+        context: TransportContext,
+    ) -> BoxFuture<'_, Result<Box<dyn PairingTransport>, TransportError>> {
+        Box::pin(async move {
+            let setup = PairingTlsSetup::new(&context.identity)?;
+            let conn = connect_pairing(addr, &setup, context.handshake_timeout).await?;
+            Ok(Box::new(conn) as Box<dyn PairingTransport>)
+        })
+    }
+
+    fn bind_pairing(
+        &self,
+        addr: SocketAddr,
+        context: TransportContext,
+    ) -> BoxFuture<'_, Result<Box<dyn PairingListenerTrait>, TransportError>> {
+        Box::pin(async move {
+            let setup = PairingTlsSetup::new(&context.identity)?;
+            let listener = PairingListener::bind(addr, &setup, context.handshake_timeout).await?;
+            Ok(Box::new(listener) as Box<dyn PairingListenerTrait>)
+        })
+    }
 }

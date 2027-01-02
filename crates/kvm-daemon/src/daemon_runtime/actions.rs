@@ -1,81 +1,32 @@
-//! 后台引擎指令处理、核心动作执行、信任名单/连接池同步与非阻塞持久化确认。
+//! `DaemonRuntime` 的指令处理、核心动作执行与非阻塞持久化确认入口。
 //!
 //! 并发纪律（H3）：
 //! - 事件循环内**绝不** `.await` 磁盘落盘确认：内存状态与 `PeerPool` 断开/拒绝立即生效；
-//! - 需要等待落盘确认的响应（移除设备、主动退群、审批入群、配对完成）交给有界异步完成路径；
+//! - 需要等待落盘确认的响应（移除设备、主动退群、审批入群）交给有界异步完成路径；
 //! - 持久化提交失败绝不吞掉或复用旧版本误报成功：保留 `TrustStore` 脏标记并如实透传错误；
-//! - 关停命令把 `reply` 交回 `run_loop`，在完成全部 `flush` 后才回复并传播任何落盘失败。
+//! - 关停命令把 `reply` 交回 `run`，在完成全部 `flush` 后才回复并传播任何落盘失败。
 
 use std::collections::HashSet;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::anyhow;
-use kvm_core::{CoreAction, PeerDisconnectReason, PeerGroupEngine};
-use kvm_platform::{
-    DisplayGroupProvider, EdgeInputCapture, EdgePortalSegment, GrabMask as PlatformGrabMask, InputInjector,
-};
-use kvm_proto::{ClipboardRejectReason, DeviceId};
-use kvm_transport::{DisconnectReason, LanDiscovery, PeerPool, SendError, SharedTrustStore};
-use tokio::sync::{Semaphore, broadcast, mpsc, oneshot};
+use kvm_core::{ClipboardRejectReason, CoreAction, PeerDisconnectReason};
+use kvm_event::DeviceId;
+use kvm_platform::{DisplayGroupProvider, EdgeInputCapture, GrabMask as PlatformGrabMask, InputInjector};
+use kvm_proto::Frame;
+use kvm_transport::{DisconnectReason, SendError};
+use tokio::sync::oneshot;
 use tracing::{debug, warn};
 
-use crate::config::DaemonConfig;
-use crate::daemon_clipboard::{
-    ClipboardBackend, ClipboardTaskEvent, ClipboardWriteJob, LocalClipboardCache, spawn_reject_clipboard,
-    spawn_serve_clipboard,
-};
+use super::{DaemonRuntime, lock_trust_write};
+use crate::daemon_clipboard::{ClipboardWriteJob, spawn_reject_clipboard, spawn_serve_clipboard};
 use crate::daemon_handle::DaemonCommand;
-use crate::daemon_pairing::PairingManager;
 use crate::daemon_state::{
     DaemonEvent, LayoutConflictSummary, PendingApprovalSummary, build_daemon_snapshot, build_workspace_snapshot,
     compute_local_edge_portals,
 };
-pub(crate) use crate::daemon_trust::{lock_trust_read, lock_trust_write};
-use crate::persist::StatePersister;
 
 const GRACEFUL_FLUSH_WAIT: Duration = Duration::from_millis(25);
-pub(crate) const MAX_CONCURRENT_PERSIST_CONFIRMS: usize = 32;
-
-/// 装配到后台引擎的四项正交平台能力。
-pub struct PlatformBundle<D, C, I, B> {
-    pub display: D,
-    pub capture: C,
-    pub injector: I,
-    pub clipboard: B,
-}
-
-/// 运行期使用的平台能力集合（剪贴板已移交给独立 actor）。
-pub(crate) struct RuntimePlatform<D, C, I> {
-    pub(crate) display: D,
-    pub(crate) capture: C,
-    pub(crate) injector: I,
-}
-
-pub(crate) struct DaemonRuntime<D, C, I> {
-    pub(crate) config: DaemonConfig,
-    pub(crate) local_id: DeviceId,
-    pub(crate) engine: PeerGroupEngine,
-    pub(crate) pool: Arc<PeerPool>,
-    pub(crate) trust: SharedTrustStore,
-    pub(crate) discovery: Arc<dyn LanDiscovery>,
-    pub(crate) platform: RuntimePlatform<D, C, I>,
-    /// 剪贴板后端 actor 句柄（异步、保序、有界写入，配置更新原子无阻塞）。
-    pub(crate) clipboard: ClipboardBackend,
-    pub(crate) pairing: PairingManager,
-    pub(crate) clipboard_cache: LocalClipboardCache,
-    pub(crate) clipboard_tx: mpsc::UnboundedSender<ClipboardTaskEvent>,
-    pub(crate) events_tx: broadcast::Sender<DaemonEvent>,
-    /// 单路径、单写者异步落盘执行器：`persist_state()` 只入队，不阻塞事件循环。
-    pub(crate) persister: StatePersister,
-    /// 有界信任持久化确认任务许可，防止慢磁盘下派生无界等待任务。
-    pub(crate) persist_confirm_sem: Arc<Semaphore>,
-    pub(crate) last_grab: PlatformGrabMask,
-    pub(crate) last_edge_portals: Vec<EdgePortalSegment>,
-    pub(crate) recent_layout_conflict: Option<LayoutConflictSummary>,
-    pub(crate) last_discovery_reconnect: Instant,
-    pub(crate) discovery_reconnect_inflight: bool,
-}
 
 impl<D, C, I> DaemonRuntime<D, C, I>
 where
@@ -83,12 +34,12 @@ where
     C: EdgeInputCapture,
     I: InputInjector,
 {
-    pub(crate) fn emit(&self, event: DaemonEvent) {
+    pub(super) fn emit(&self, event: DaemonEvent) {
         let _ = self.events_tx.send(event);
     }
 
-    /// 处理一条控制指令；若为关停指令则返回调用方 `reply` 通道，由 `run_loop` 在 `flush` 后回复。
-    pub(crate) async fn handle_command(&mut self, cmd: DaemonCommand) -> Option<oneshot::Sender<anyhow::Result<()>>> {
+    /// 处理一条控制指令；若为关停指令则返回调用方 `reply` 通道，由 `run` 在 `flush` 后回复。
+    pub(super) async fn handle_command(&mut self, cmd: DaemonCommand) -> Option<oneshot::Sender<anyhow::Result<()>>> {
         let now = Instant::now();
         match cmd {
             DaemonCommand::Snapshot { reply } => {
@@ -234,16 +185,16 @@ where
         None
     }
 
-    pub(crate) async fn apply_actions(&mut self, actions: Vec<CoreAction>, now: Instant) {
+    pub(super) async fn apply_actions(&mut self, actions: Vec<CoreAction>, now: Instant) {
         let mut sent_peers: HashSet<DeviceId> = HashSet::new();
         let mut disconnects: Vec<(DeviceId, PeerDisconnectReason)> = Vec::new();
         let mut backpressure_peers: Vec<DeviceId> = Vec::new();
 
         for action in actions {
             match action {
-                CoreAction::Send { to, frame } => {
+                CoreAction::Send { to, message } => {
                     sent_peers.insert(to);
-                    if let Err(err) = self.pool.try_send(to, frame) {
+                    if let Err(err) = self.pool.try_send(to, Frame::from(message)) {
                         debug!(?to, ?err, "fast channel send failed");
                         if err == SendError::Full {
                             backpressure_peers.push(to);
@@ -343,9 +294,6 @@ where
                     }
                     self.pool.revoke_peer(peer);
                 }
-                PeerDisconnectReason::HeartbeatTimeout => {
-                    self.pool.disconnect_peer(peer, DisconnectReason::HeartbeatTimeout);
-                }
                 PeerDisconnectReason::Backpressure => {
                     self.pool.disconnect_peer(peer, DisconnectReason::Backpressure);
                 }
@@ -364,7 +312,7 @@ where
         }
     }
 
-    pub(crate) fn sync_edge_portals(&mut self) {
+    pub(super) fn sync_edge_portals(&mut self) {
         let next = compute_local_edge_portals(
             self.engine.workspace(),
             &self.local_id,

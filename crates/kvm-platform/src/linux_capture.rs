@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use evdev::InputEvent as RawEvdevEvent;
 use kvm_event::InputEvent;
-use kvm_proto::ScreenId;
+use kvm_layout::ScreenId;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};

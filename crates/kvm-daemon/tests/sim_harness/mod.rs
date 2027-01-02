@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use kvm_daemon::{DaemonConfig, DaemonEvent, DaemonHandle, EdgeKvmDaemon, PairingSessionSummary, PlatformBundle};
-use kvm_layout::{DisplayGroup, Screen};
+use kvm_event::DeviceId;
+use kvm_layout::{DisplayGroup, Screen, ScreenId, ScreenKind};
 use kvm_platform::mock::{
     MockDisplayGroupHandle, MockDisplayGroupProvider, MockEdgeCapture, MockEdgeCaptureHandle, MockInputInjector,
     MockTextClipboard, MockTextClipboardHandle,
 };
-use kvm_proto::{DeviceId, ScreenId, ScreenKind};
 use kvm_transport::{
     DiscoveryInterface, InMemoryDiscoveryHub, LanDiscovery, MockDiscovery, PairingConfig, PeerPoolConfig,
 };

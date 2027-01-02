@@ -25,12 +25,12 @@
 
 | Crate / 目录 | 职责 | 允许的工作区依赖 |
 | :--- | :--- | :--- |
-| `crates/kvm-event` | 统一键鼠事件与 Linux evdev 键码基准（纯逻辑，零 IO） | 无 |
-| `crates/kvm-layout` | **本机屏组**刚体几何、**全局排布**、**共享边**、拖拽磁吸与拔插记忆（纯逻辑，零 IO） | `kvm-proto` |
-| `crates/kvm-proto` | 快/慢双通道与配对通道二进制编解码、流式上限校验（纯逻辑，零 IO） | `kvm-event` |
-| `crates/kvm-core` | **信任设备群**状态机、正交**鼠标所在屏**/**焦点屏幕**、1 跳移交、防卡键与剪贴板防回环（纯逻辑，零 IO） | `kvm-event`, `kvm-layout`, `kvm-proto` |
-| `crates/kvm-transport` | 逐网卡 UDP 发现、6 位**配对码** ALPN 握手、持久化信任存储、`PeerPool` mTLS 双通道 | `kvm-proto` |
-| `crates/kvm-platform` | 4 个正交平台接口（屏组/共享边捕获/键鼠注入/文本剪贴板）+ Wayland/evdev/Windows 实现（`mock` 仅 `test-utils`） | `kvm-event`, `kvm-layout`, `kvm-proto` |
+| `crates/kvm-event` | 统一键鼠事件、Linux evdev 键码基准与跨层设备基础值类型（`DeviceId` / `OsKind`，纯逻辑，零 IO） | 无 |
+| `crates/kvm-layout` | **屏幕**标识与方向、**本机屏组**刚体几何、**全局排布**、**共享边**、拖拽磁吸与拔插记忆（纯逻辑，零 IO） | `kvm-event` |
+| `crates/kvm-core` | **信任设备群**状态机、领域对等消息、正交**鼠标所在屏**/**焦点屏幕**、1 跳移交、防卡键与剪贴板防回环（纯逻辑，零 IO） | `kvm-event`, `kvm-layout` |
+| `crates/kvm-proto` | 快/慢双通道与配对通道二进制编解码、线缆 DTO、协议边界 `From`/`TryFrom` 领域转换与流式上限校验（纯逻辑，零 IO） | `kvm-event`, `kvm-layout`, `kvm-core` |
+| `crates/kvm-transport` | 逐网卡 UDP 发现、6 位**配对码** ALPN 握手、持久化信任存储、`PeerPool` mTLS 双通道 | `kvm-event`, `kvm-core`, `kvm-proto` |
+| `crates/kvm-platform` | 4 个正交平台接口（屏组/共享边捕获/键鼠注入/文本剪贴板）+ Wayland/evdev/Windows 实现（`mock` 仅 `test-utils`） | `kvm-event`, `kvm-layout` |
 | `crates/kvm-daemon` | 组合根、事件循环、本机回环控制接口（随机口令 + SSE）、CLI、用户级自启与防火墙模板 | 以上全部 |
 | `ui/` | 内嵌进**后台引擎**的零构建极简灰黑工具风 ES 模块静态网页**控制界面** | 通过本机回环 HTTP/SSE 通信 |
 

@@ -28,7 +28,7 @@ async fn next_state_changed(events: &mut tokio::sync::broadcast::Receiver<Daemon
 
 async fn next_clipboard_synced(
     events: &mut tokio::sync::broadcast::Receiver<DaemonEvent>,
-) -> (kvm_proto::DeviceId, usize) {
+) -> (kvm_event::DeviceId, usize) {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             match events.recv().await {

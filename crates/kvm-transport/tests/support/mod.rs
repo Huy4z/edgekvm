@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use kvm_proto::{DeviceId, OsKind};
+use kvm_event::{DeviceId, OsKind};
 use kvm_transport::{
     Identity, LocalPairingInfo, PairingConfig, PairingGuard, PairingOutcome, PairingPrompt, PairingServer,
     PendingPairing, SharedTrustStore, TrustStore, TrustedPeer, pair_with_peer,

@@ -7,27 +7,29 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use kvm_proto::{DeviceId, Frame, WireMember};
+use kvm_event::DeviceId;
+
+use crate::message::{GroupMember, PeerMessage};
 
 /// 收到远端 `MembershipSync` 后的处理结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MembershipSyncOutcome {
     Accepted {
-        /// 需要单跳转发给其他已连接在线成员的同步帧。
-        forward: Frame,
-        /// 本机包含远端缺失的本地成员且完成并集合并后，需要回推给发送方的合并同步帧。
-        reply: Option<Frame>,
+        /// 需要单跳转发给其他已连接在线成员的同步消息。
+        forward: PeerMessage,
+        /// 本机包含远端缺失的本地成员且完成并集合并后，需要回推给发送方的合并同步消息。
+        reply: Option<PeerMessage>,
         /// 本次新被标记撤销墓碑的设备列表（调用方应立刻断开连接）。
         newly_revoked: Vec<DeviceId>,
         /// 因关闭「允许群内其他设备引入新设备」而进入待审批列表的成员。
-        newly_pending: Vec<WireMember>,
+        newly_pending: Vec<GroupMember>,
         /// 本次新自动加入信任列表的成员。
         newly_trusted: Vec<DeviceId>,
     },
     /// 版本与作者完全一致，幂等忽略。
     Ignored,
     /// 本机版本更高，应把本机最新成员列表回推给发送方。
-    LocalNewer { reply: Frame },
+    LocalNewer { reply: PeerMessage },
 }
 
 /// 信任设备群成员状态机（含撤销墓碑与待审批暂存）。
@@ -36,8 +38,8 @@ pub struct MembershipState {
     local_device: DeviceId,
     rev: u64,
     author_id: DeviceId,
-    members: BTreeMap<[u8; 32], WireMember>,
-    pending_approval: BTreeMap<[u8; 32], WireMember>,
+    members: BTreeMap<[u8; 32], GroupMember>,
+    pending_approval: BTreeMap<[u8; 32], GroupMember>,
 }
 
 impl MembershipState {
@@ -45,7 +47,7 @@ impl MembershipState {
         let mut members = BTreeMap::new();
         members.insert(
             local_device.0,
-            WireMember {
+            GroupMember {
                 device_id: local_device,
                 display_name: display_name.into(),
                 revoked: false,
@@ -68,7 +70,7 @@ impl MembershipState {
     }
 
     /// 导出按 `DeviceId` 排序的完整成员记录（含撤销墓碑）。
-    pub fn members(&self) -> Vec<WireMember> {
+    pub fn members(&self) -> Vec<GroupMember> {
         self.members.values().cloned().collect()
     }
 
@@ -78,7 +80,7 @@ impl MembershipState {
     }
 
     /// 等待本机用户手工审批的群内新引入设备。
-    pub fn pending_approvals(&self) -> Vec<WireMember> {
+    pub fn pending_approvals(&self) -> Vec<GroupMember> {
         self.pending_approval.values().cloned().collect()
     }
 
@@ -94,49 +96,49 @@ impl MembershipState {
         self.pending_approval.contains_key(&device_id.0)
     }
 
-    pub fn member(&self, device_id: &DeviceId) -> Option<&WireMember> {
+    pub fn member(&self, device_id: &DeviceId) -> Option<&GroupMember> {
         self.members.get(&device_id.0)
     }
 
     /// 启动时从持久化信任名单预加载成员，不递增版本号以免覆盖群内较新状态。
-    pub fn seed_member(&mut self, member: WireMember) {
+    pub fn seed_member(&mut self, member: GroupMember) {
         if member.device_id == self.local_device {
             return;
         }
         self.members.insert(member.device_id.0, member);
     }
 
-    /// 构造当前的 `MembershipSync` 广播帧。
-    pub fn sync_frame(&self) -> Frame {
-        Frame::MembershipSync { rev: self.rev, author_id: self.author_id, members: self.members() }
+    /// 构造当前的 `MembershipSync` 广播消息。
+    pub fn sync_message(&self) -> PeerMessage {
+        PeerMessage::MembershipSync { rev: self.rev, author_id: self.author_id, members: self.members() }
     }
 
-    /// 本机通过 6 位配对码完成直接配对：清除旧墓碑/待审批、恢复本机活跃状态、递增版本并产出广播帧。
+    /// 本机通过 6 位配对码完成直接配对：清除旧墓碑/待审批、恢复本机活跃状态、递增版本并产出广播消息。
     pub fn pair_device(
         &mut self,
         device_id: DeviceId,
         display_name: impl Into<String>,
         last_addrs: Vec<String>,
-    ) -> Frame {
+    ) -> PeerMessage {
         if let Some(local) = self.members.get_mut(&self.local_device.0) {
             local.revoked = false;
         }
         self.pending_approval.remove(&device_id.0);
         self.members.insert(
             device_id.0,
-            WireMember { device_id, display_name: display_name.into(), revoked: false, last_addrs },
+            GroupMember { device_id, display_name: display_name.into(), revoked: false, last_addrs },
         );
         self.bump_local_rev();
-        self.sync_frame()
+        self.sync_message()
     }
 
     /// 人工同意一台待审批的群内新引入设备。
-    pub fn approve_pending(&mut self, device_id: DeviceId) -> Option<Frame> {
+    pub fn approve_pending(&mut self, device_id: DeviceId) -> Option<PeerMessage> {
         let mut record = self.pending_approval.remove(&device_id.0)?;
         record.revoked = false;
         self.members.insert(device_id.0, record);
         self.bump_local_rev();
-        Some(self.sync_frame())
+        Some(self.sync_message())
     }
 
     /// 人工拒绝一台待审批的群内新引入设备（将其从待审批移除，不加入信任列表）。
@@ -145,7 +147,7 @@ impl MembershipState {
     }
 
     /// 移除群内指定设备：写入 `revoked = true` 墓碑、递增版本并广播全群。
-    pub fn remove_device(&mut self, device_id: DeviceId) -> Option<Frame> {
+    pub fn remove_device(&mut self, device_id: DeviceId) -> Option<PeerMessage> {
         if device_id == self.local_device {
             return Some(self.self_leave());
         }
@@ -153,17 +155,17 @@ impl MembershipState {
         let entry = self.members.get_mut(&device_id.0)?;
         entry.revoked = true;
         self.bump_local_rev();
-        Some(self.sync_frame())
+        Some(self.sync_message())
     }
 
-    /// 本机主动退出信任设备群：将本机置为撤销墓碑并产出通知群内其余成员的同步帧。
-    pub fn self_leave(&mut self) -> Frame {
+    /// 本机主动退出信任设备群：将本机置为撤销墓碑并产出通知群内其余成员的同步消息。
+    pub fn self_leave(&mut self) -> PeerMessage {
         if let Some(local) = self.members.get_mut(&self.local_device.0) {
             local.revoked = true;
         }
         self.pending_approval.clear();
         self.bump_local_rev();
-        self.sync_frame()
+        self.sync_message()
     }
 
     /// 合并远端发来的 `MembershipSync`，按 `(rev, author_id)` 全序收敛。
@@ -171,12 +173,12 @@ impl MembershipState {
         &mut self,
         rev: u64,
         author_id: DeviceId,
-        remote_members: Vec<WireMember>,
+        remote_members: Vec<GroupMember>,
         allow_peer_introduced_join: bool,
     ) -> MembershipSyncOutcome {
         match (rev, author_id.0).cmp(&(self.rev, self.author_id.0)) {
             Ordering::Equal => return MembershipSyncOutcome::Ignored,
-            Ordering::Less => return MembershipSyncOutcome::LocalNewer { reply: self.sync_frame() },
+            Ordering::Less => return MembershipSyncOutcome::LocalNewer { reply: self.sync_message() },
             Ordering::Greater => {}
         }
 
@@ -239,7 +241,7 @@ impl MembershipState {
 
         if has_local_only_member {
             self.bump_local_rev();
-            let merged = self.sync_frame();
+            let merged = self.sync_message();
             return MembershipSyncOutcome::Accepted {
                 forward: merged.clone(),
                 reply: Some(merged),
@@ -250,7 +252,7 @@ impl MembershipState {
         }
 
         MembershipSyncOutcome::Accepted {
-            forward: Frame::MembershipSync { rev, author_id, members: remote_members },
+            forward: PeerMessage::MembershipSync { rev, author_id, members: remote_members },
             reply: None,
             newly_revoked,
             newly_pending,

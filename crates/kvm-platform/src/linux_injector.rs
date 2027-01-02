@@ -6,7 +6,7 @@ use std::io::ErrorKind;
 use evdev::uinput::VirtualDevice;
 use evdev::{AttributeSet, EventType, InputEvent as RawEvent, KeyCode, RelativeAxisCode};
 use kvm_event::{InputEvent, ScrollAxis};
-use kvm_proto::ScreenId;
+use kvm_layout::ScreenId;
 use tracing::info;
 
 use super::{UINPUT_HINT, VIRTUAL_KBD_NAME, VIRTUAL_MOUSE_NAME};

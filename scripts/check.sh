@@ -25,3 +25,6 @@ echo "==> node --input-type=module --check (ui/*.js)"
 for js in ui/*.js; do
   node --input-type=module --check < "$js"
 done
+
+echo "==> node scripts/test_canvas_geom.mjs (ui/canvas_geom.js 黄金夹具双端一致性)"
+node scripts/test_canvas_geom.mjs

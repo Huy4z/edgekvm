@@ -2,9 +2,9 @@ mod common;
 
 use common::*;
 use kvm_layout::{
-    DisplayGroup, GroupPlacement, LayoutConfig, LayoutError, Workspace, WorkspaceLayout, outer_contour_segments,
+    DisplayGroup, GroupPlacement, LayoutConfig, LayoutError, ScreenId, ScreenKind, Workspace, WorkspaceLayout,
+    outer_contour_segments,
 };
-use kvm_proto::{ScreenId, ScreenKind, WireGroupPlacement};
 
 #[test]
 fn layout_config_defaults_match_prototype_thresholds() {
@@ -18,17 +18,17 @@ fn layout_config_defaults_match_prototype_thresholds() {
 }
 
 #[test]
-fn workspace_layout_roundtrips_wire_placements() {
-    let wire = vec![
-        WireGroupPlacement { device_id: dev(1), x: 10, y: -20 },
-        WireGroupPlacement { device_id: dev(2), x: 110, y: -20 },
-    ];
-    let layout = WorkspaceLayout::from_wire(7, dev(0), wire.clone());
+fn workspace_layout_manages_domain_placements() {
+    let placements =
+        vec![GroupPlacement { device_id: dev(1), x: 10, y: -20 }, GroupPlacement { device_id: dev(2), x: 110, y: -20 }];
+    let mut layout = WorkspaceLayout { rev: 7, author_id: dev(0), placements };
     assert_eq!(layout.rev, 7);
     assert_eq!(layout.author_id, dev(0));
     assert_eq!(layout.placements.len(), 2);
     assert_eq!(layout.placement(&dev(2)), Some(&GroupPlacement { device_id: dev(2), x: 110, y: -20 }));
-    assert_eq!(layout.to_wire(), wire);
+    assert!(layout.set_placement(dev(2), 140, -10));
+    assert_eq!(layout.placement(&dev(2)), Some(&GroupPlacement { device_id: dev(2), x: 140, y: -10 }));
+    assert!(!layout.set_placement(dev(9), 0, 0));
 }
 
 #[test]
