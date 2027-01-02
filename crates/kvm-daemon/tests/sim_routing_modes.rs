@@ -321,7 +321,7 @@ fn windows_keyboard_hook_switches_focus_from_local_via_left_alt_digit_without_st
     let mut engine = PeerGroupEngine::new(dev_a, "Win-A", group_a, now);
     engine.pair_device(dev_b, "Peer-B", vec![]);
     // 把远端设备 B 摆在悬空位置（无任何共享边），验证本地焦点下仍可用 LeftAlt + 2 切入。
-    engine.workspace_mut().add_device(group_b, 5000, 0).unwrap();
+    engine.add_device_to_workspace(group_b, 5000, 0).unwrap();
     assert!(engine.workspace().shared_edges().is_empty(), "remote device B must be floating with no shared edge");
     let _ = engine.on_peer_connected(dev_b, now);
     assert_eq!(engine.routing().focused_device, dev_a);

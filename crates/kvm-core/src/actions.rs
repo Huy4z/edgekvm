@@ -23,7 +23,6 @@ impl GrabMask {
 /// 断开某台远端设备连接的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerDisconnectReason {
-    HeartbeatTimeout,
     Backpressure,
     VersionMismatch(u16),
     Revoked,

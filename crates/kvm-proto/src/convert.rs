@@ -13,6 +13,9 @@ pub enum WireConversionError {
     /// 旧版单连接帧（`Hello`/`Enter`/`Leave`）不属于多设备信任设备群领域消息。
     #[error("legacy single-link frame cannot be converted into a peer-group message")]
     LegacyFrame,
+    /// 传输层保活帧（`Ping`/`Pong`）由 `kvm-transport` 直接处理，不进入领域状态机。
+    #[error("transport keepalive frame is handled by kvm-transport, not peer-group domain logic")]
+    TransportKeepaliveFrame,
 }
 
 impl From<Screen> for WireScreen {
@@ -81,8 +84,6 @@ impl From<PeerMessage> for Frame {
             PeerMessage::PeerHello { version, capabilities, device_id, display_name } => {
                 Self::PeerHello { version, capabilities, device_id, display_name }
             }
-            PeerMessage::Ping { nonce } => Self::Ping { nonce },
-            PeerMessage::Pong { nonce } => Self::Pong { nonce },
             PeerMessage::Input { seq, ts_us, event } => Self::Input { seq, ts_us, event },
             PeerMessage::Ack { serial } => Self::Ack { serial },
             PeerMessage::PointerEnter { serial, target_screen, entry_edge, norm_pos_milli } => {
@@ -122,11 +123,12 @@ impl TryFrom<Frame> for PeerMessage {
             Frame::Hello { .. } | Frame::Enter { .. } | Frame::Leave { .. } => {
                 return Err(WireConversionError::LegacyFrame);
             }
+            Frame::Ping { .. } | Frame::Pong { .. } => {
+                return Err(WireConversionError::TransportKeepaliveFrame);
+            }
             Frame::PeerHello { version, capabilities, device_id, display_name } => {
                 Self::PeerHello { version, capabilities, device_id, display_name }
             }
-            Frame::Ping { nonce } => Self::Ping { nonce },
-            Frame::Pong { nonce } => Self::Pong { nonce },
             Frame::Input { seq, ts_us, event } => Self::Input { seq, ts_us, event },
             Frame::Ack { serial } => Self::Ack { serial },
             Frame::PointerEnter { serial, target_screen, entry_edge, norm_pos_milli } => {

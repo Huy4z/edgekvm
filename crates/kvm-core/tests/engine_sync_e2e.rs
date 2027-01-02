@@ -1,9 +1,6 @@
 use std::time::{Duration, Instant};
 
-use kvm_core::{
-    CoreAction, HEARTBEAT_TIMEOUT, LocalClipboardOutcome, LocalSwitches, PeerDisconnectReason, PeerGroupEngine,
-    PeerMessage,
-};
+use kvm_core::{CoreAction, LocalClipboardOutcome, LocalSwitches, PeerDisconnectReason, PeerGroupEngine, PeerMessage};
 use kvm_event::DeviceId;
 use kvm_layout::{DisplayGroup, Screen, ScreenId, ScreenKind};
 
@@ -175,7 +172,7 @@ fn engine_layout_snapshot_forwards_once_and_notifies_concurrent_conflict() {
 }
 
 #[test]
-fn unsupported_message_enforces_revoked_pending_gates_and_refreshes_heartbeat() {
+fn unsupported_message_enforces_revoked_and_pending_gates() {
     let t0 = Instant::now();
     let dev_a = dev(1);
     let dev_b = dev(2);
@@ -189,28 +186,12 @@ fn unsupported_message_enforces_revoked_pending_gates_and_refreshes_heartbeat() 
     let _ = eng_a.on_peer_connected(dev_b, t0);
     let _ = eng_b.on_peer_connected(dev_a, t0);
 
-    // 1. Connected peer sending an unsupported/legacy message refreshes last_rx so heartbeat stays alive.
-    let refresh_at = t0 + HEARTBEAT_TIMEOUT - Duration::from_millis(500);
-    assert!(eng_a.on_unsupported_message(dev_b, refresh_at).is_empty());
-
-    let after_initial_window = t0 + HEARTBEAT_TIMEOUT + Duration::from_millis(100);
-    let tick_alive = eng_a.on_tick(after_initial_window);
-    assert!(
-        !tick_alive.iter().any(|a| matches!(a, CoreAction::DisconnectPeer { peer, .. } if *peer == dev_b)),
-        "unsupported message must refresh peer liveness"
-    );
+    // 1. Connected trusted peer sending an unsupported/legacy message is ignored without disconnecting.
+    assert!(eng_a.on_unsupported_message(dev_b, t0 + Duration::from_millis(50)).is_empty());
     assert!(eng_a.is_peer_connected(&dev_b));
-
-    // Past HEARTBEAT_TIMEOUT since the unsupported message, peer times out as expected.
-    let tick_expired = eng_a.on_tick(refresh_at + HEARTBEAT_TIMEOUT + Duration::from_millis(1));
-    assert!(tick_expired.iter().any(|a| matches!(
-        a,
-        CoreAction::DisconnectPeer { peer, reason: PeerDisconnectReason::HeartbeatTimeout } if *peer == dev_b
-    )));
 
     // 2. Pending-approval peer sending an unsupported message is disconnected with PendingApproval.
     let _ = eng_a.set_switches(LocalSwitches { allow_peer_introduced_join: false, ..Default::default() }, t0);
-    let _ = eng_a.on_peer_connected(dev_b, t0);
     let sync_acts = eng_b.pair_device(dev_c, "C", vec![]);
     let sync_msg = sync_acts
         .into_iter()

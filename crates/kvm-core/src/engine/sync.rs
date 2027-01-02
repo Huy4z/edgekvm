@@ -5,12 +5,11 @@ use std::time::Instant;
 use kvm_event::DeviceId;
 use kvm_layout::{DisplayGroup, HotplugResult, LayoutError, SnapResult};
 
+use super::{PeerConnectionState, PeerGroupEngine};
 use crate::actions::{CoreAction, PeerDisconnectReason};
 use crate::clipboard::{ClipboardError, LocalClipboardOutcome};
-use crate::engine::PeerGroupEngine;
 use crate::membership::MembershipSyncOutcome;
 use crate::message::{GroupMember, PEER_PROTOCOL_VERSION, PeerMessage};
-use crate::peer_group::{HEARTBEAT_TIMEOUT, PING_INTERVAL, PeerConnectionState};
 
 impl PeerGroupEngine {
     /// 在工作区中添加一台设备的本机屏组（初始化或测试摆放）。
@@ -130,7 +129,7 @@ impl PeerGroupEngine {
     }
 
     /// 新远端设备完成 mTLS 建连。
-    pub fn on_peer_connected(&mut self, peer: DeviceId, now: Instant) -> Vec<CoreAction> {
+    pub fn on_peer_connected(&mut self, peer: DeviceId, _now: Instant) -> Vec<CoreAction> {
         if peer == self.local_device {
             return Vec::new();
         }
@@ -144,7 +143,7 @@ impl PeerGroupEngine {
             return vec![CoreAction::DisconnectPeer { peer, reason: PeerDisconnectReason::Untrusted }];
         }
 
-        self.peers.insert(peer.0, PeerConnectionState::new(peer, now));
+        self.peers.insert(peer.0, PeerConnectionState::new(peer));
         let _ = self.layout_sync.workspace_mut().set_online(&peer, true);
 
         let mut out = vec![CoreAction::Send {
@@ -169,7 +168,7 @@ impl PeerGroupEngine {
         out
     }
 
-    /// 某台远端设备断开连接：只清理该设备的入站/出站键位与租约，绝不影响其余设备。
+    /// 某台远端设备断开连接（含传输层心跳超时与对端关闭）：只清理该设备的入站/出站键位与租约，绝不影响其余设备。
     pub fn on_peer_disconnected(&mut self, peer: DeviceId, now: Instant) -> Vec<CoreAction> {
         let mut out = Vec::new();
         self.cleanup_peer_state(peer, now, &mut out);
@@ -181,34 +180,7 @@ impl PeerGroupEngine {
         self.disconnect_peer_internal(peer, PeerDisconnectReason::Backpressure, now)
     }
 
-    /// 定时器滴答：每 1 秒向已连接成员发心跳，超过 3 秒无回包只断开超时成员。
-    pub fn on_tick(&mut self, now: Instant) -> Vec<CoreAction> {
-        let mut out = Vec::new();
-        let mut timed_out = Vec::new();
-
-        for peer in self.peers.values_mut() {
-            if now.duration_since(peer.last_rx) > HEARTBEAT_TIMEOUT {
-                timed_out.push(peer.device_id);
-                continue;
-            }
-            if now.duration_since(peer.last_ping) >= PING_INTERVAL {
-                peer.last_ping = now;
-                peer.ping_nonce = peer.ping_nonce.wrapping_add(1);
-                if peer.ping_inflight.is_none() {
-                    peer.ping_inflight = Some((peer.ping_nonce, now));
-                }
-                let nonce = peer.ping_inflight.map_or(peer.ping_nonce, |(n, _)| n);
-                out.push(CoreAction::Send { to: peer.device_id, message: PeerMessage::Ping { nonce } });
-            }
-        }
-
-        for peer in timed_out {
-            out.extend(self.disconnect_peer_internal(peer, PeerDisconnectReason::HeartbeatTimeout, now));
-        }
-        out
-    }
-
-    pub(crate) fn on_membership_sync(
+    pub(super) fn on_membership_sync(
         &mut self,
         from: DeviceId,
         rev: u64,

@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use kvm_core::{
-    ControlChannel, CoreAction, FocusMode, GrabMask, HEARTBEAT_TIMEOUT, LocalSwitches, PING_INTERVAL,
-    PeerDisconnectReason, PeerGroupEngine, PeerMessage, RevokeReason,
+    ControlChannel, CoreAction, FocusMode, GrabMask, LocalSwitches, PeerDisconnectReason, PeerGroupEngine, PeerMessage,
+    RevokeReason,
 };
 use kvm_event::keycode::{BTN_LEFT, BTN_RIGHT, KEY_A, KEY_LEFTCTRL};
 use kvm_event::{DeviceId, InputEvent};
@@ -285,7 +285,7 @@ fn local_switches_disable_incoming_and_pause_sharing_cleanly() {
 }
 
 #[test]
-fn heartbeat_timeout_and_backpressure_release_only_affected_peer() {
+fn peer_disconnect_and_backpressure_release_only_affected_peer() {
     let t0 = Instant::now();
     let mut group = PeerGroup3::new(t0);
 
@@ -306,30 +306,15 @@ fn heartbeat_timeout_and_backpressure_release_only_affected_peer() {
     let acts = group.engines.get_mut(&3).unwrap().on_local_input(InputEvent::Key { code: KEY_A, pressed: true }, t0);
     group.deliver(3, acts, t0);
 
-    // At t0 + 1s: A sends Ping to both B and C. Only C replies Pong!
-    let tick1 = group.engines.get_mut(&1).unwrap().on_tick(t0 + PING_INTERVAL);
-    let mut c_only = Vec::new();
-    for act in tick1 {
-        if matches!(&act, CoreAction::Send { to, .. } if *to == dev(3)) {
-            c_only.push(act);
-        }
-    }
-    group.deliver(1, c_only, t0 + PING_INTERVAL);
-
-    // At t0 + 3s + 1ms: B times out, C is still alive!
-    let tick_timeout = group.engines.get_mut(&1).unwrap().on_tick(t0 + HEARTBEAT_TIMEOUT + Duration::from_millis(1));
-    assert!(tick_timeout.iter().any(|a| matches!(
-        a,
-        CoreAction::DisconnectPeer { peer, reason: PeerDisconnectReason::HeartbeatTimeout } if *peer == dev(2)
-    )));
-    // Only B's BTN_RIGHT is released; C's KEY_A remains held and C stays connected!
+    // Transport reports B disconnected (e.g. heartbeat timeout or TCP drop): only B's BTN_RIGHT is released!
+    let disc_acts = group.engines.get_mut(&1).unwrap().on_peer_disconnected(dev(2), t0 + Duration::from_secs(3));
     assert!(
-        tick_timeout
+        disc_acts
             .iter()
             .any(|a| matches!(a, CoreAction::Inject(InputEvent::MouseButton { button: BTN_RIGHT, pressed: false })))
     );
     assert!(
-        !tick_timeout.iter().any(|a| matches!(a, CoreAction::Inject(InputEvent::Key { code: KEY_A, pressed: false })))
+        !disc_acts.iter().any(|a| matches!(a, CoreAction::Inject(InputEvent::Key { code: KEY_A, pressed: false })))
     );
     assert!(group.engines[&1].is_peer_connected(&dev(3)));
     assert!(!group.engines[&1].is_peer_connected(&dev(2)));
